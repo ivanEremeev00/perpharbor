@@ -187,7 +187,7 @@ export const THEME_LIST: readonly TerminalTheme[] = [
 ];
 
 export function isValidThemeId(value: string): value is ThemeId {
-  return value in THEMES;
+  return Object.hasOwn(THEMES, value);
 }
 
 export function getAccentContrastText(hex: string): string {

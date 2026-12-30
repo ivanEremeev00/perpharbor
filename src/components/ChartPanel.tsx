@@ -13,7 +13,13 @@ import {
 } from 'lightweight-charts';
 import { TIMEFRAMES, type CandleBar } from '../adapters/types';
 import { THEMES } from '../config/themes';
-import { formatPrice, formatUsd, calcUnrealizedPnl } from '../engine/perpMath';
+import {
+  calcUnrealizedPnl,
+  formatPrice,
+  formatUsd,
+  getPricePrecision,
+  getPriceTickSize,
+} from '../engine/perpMath';
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { useMarketStore } from '../store/marketStore';
@@ -25,7 +31,9 @@ export function ChartPanel() {
   const candles = useMarketStore((s) => s.candles);
   const latestCandle = useMarketStore((s) => s.latestCandle);
   const candleVersion = useMarketStore((s) => s.candleVersion);
-  const markPrice = useMarketStore((s) => s.markets[s.activeCoin]?.markPrice ?? s.orderBook?.midPrice ?? 0);
+  const market = useMarketStore((s) => s.markets[s.activeCoin]);
+  const markPrice = market?.markPrice ?? 0;
+  const szDecimals = market?.szDecimals;
 
   const themeId = useBrandStore((s) => s.themeId);
   const accentColor = useBrandStore((s) => s.accentColor);
@@ -116,6 +124,23 @@ export function ChartPanel() {
     };
   }, []);
 
+  // Dynamically set per-instrument price precision & minMove (P2-02: e.g. DOGE 0.04669 / 0.15)
+  const refPriceForPrecision = markPrice || latestCandle?.close || candles[candles.length - 1]?.close || 0;
+  const pricePrecision = refPriceForPrecision > 0 ? getPricePrecision(refPriceForPrecision, szDecimals) : 2;
+  const priceMinMove = refPriceForPrecision > 0 ? getPriceTickSize(refPriceForPrecision, szDecimals) : 0.01;
+
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    if (!candleSeries) return;
+    candleSeries.applyOptions({
+      priceFormat: {
+        type: 'price',
+        precision: pricePrecision,
+        minMove: priceMinMove,
+      },
+    });
+  }, [pricePrecision, priceMinMove]);
+
   // Re-apply chart theme when themeId changes
   useEffect(() => {
     const chart = chartRef.current;
@@ -148,7 +173,7 @@ export function ChartPanel() {
     });
   }, [themeId]);
 
-  // Apply full candle snapshot when market/timeframe changes
+  // Apply full candle buffer snapshot on mount or symbol/timeframe snapshot change (P2-07)
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
@@ -156,8 +181,9 @@ export function ChartPanel() {
     if (!candleSeries || !volumeSeries || !chart) return;
 
     const theme = THEMES[useBrandStore.getState().themeId];
+    const currentBars = useMarketStore.getState().candles;
 
-    if (candles.length === 0) {
+    if (currentBars.length === 0) {
       candleSeries.setData([]);
       volumeSeries.setData([]);
       lastCandleTimeRef.current = 0;
@@ -165,7 +191,7 @@ export function ChartPanel() {
     }
 
     const deduped: CandleBar[] = [];
-    for (const c of candles) {
+    for (const c of currentBars) {
       const prev = deduped[deduped.length - 1];
       if (prev && prev.time === c.time) {
         deduped[deduped.length - 1] = c;
@@ -192,7 +218,7 @@ export function ChartPanel() {
     );
     lastCandleTimeRef.current = deduped[deduped.length - 1]?.time ?? 0;
     chart.timeScale().fitContent();
-  }, [candleVersion, candles]);
+  }, [candleVersion, activeCoin, activeTimeframe]);
 
   // Apply incremental live candle updates
   useEffect(() => {
@@ -315,6 +341,7 @@ export function ChartPanel() {
               <button
                 key={tf}
                 type="button"
+                data-testid={`tf-btn-${tf}`}
                 onClick={() => setActiveTimeframe(tf)}
                 className="rounded px-2 py-0.5 font-mono-num text-[11px] font-semibold transition-colors"
                 style={{
@@ -333,16 +360,16 @@ export function ChartPanel() {
           {activeBar && (
             <>
               <span style={{ color: 'var(--text-muted)' }}>
-                O <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.open)}</span>
+                O <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.open, szDecimals)}</span>
               </span>
               <span style={{ color: 'var(--text-muted)' }}>
-                H <span style={{ color: 'var(--long)' }}>{formatPrice(activeBar.high)}</span>
+                H <span style={{ color: 'var(--long)' }}>{formatPrice(activeBar.high, szDecimals)}</span>
               </span>
               <span style={{ color: 'var(--text-muted)' }}>
-                L <span style={{ color: 'var(--short)' }}>{formatPrice(activeBar.low)}</span>
+                L <span style={{ color: 'var(--short)' }}>{formatPrice(activeBar.low, szDecimals)}</span>
               </span>
               <span style={{ color: 'var(--text-muted)' }}>
-                C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close)}</span>
+                C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close, szDecimals)}</span>
               </span>
             </>
           )}
@@ -355,7 +382,7 @@ export function ChartPanel() {
                 color: position.side === 'long' ? 'var(--long)' : 'var(--short)',
               }}
             >
-              {position.side.toUpperCase()} @ {formatPrice(position.entryPrice)} · {formatUsd(uPnl, true)}
+              {position.side.toUpperCase()} @ {formatPrice(position.entryPrice, szDecimals)} · {formatUsd(uPnl, true)}
             </span>
           )}
         </div>

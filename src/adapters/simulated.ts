@@ -1,3 +1,4 @@
+import { getPriceTickSize, quantizePrice } from '../engine/perpMath';
 import {
   TIMEFRAME_SECONDS,
   type CandleBar,
@@ -7,6 +8,7 @@ import {
   type OrderBookLevel,
   type OrderBookSnapshot,
   type Timeframe,
+  type TopQuote,
   type TradeTick,
 } from './types';
 
@@ -30,8 +32,8 @@ const SEED_MARKETS: readonly SeedMarketSpec[] = [
     fundingRate: 0.0000125,
     openInterestUsd: 1_840_000_000,
     volume24hUsd: 4_620_000_000,
-    maxLeverage: 50,
-    szDecimals: 4,
+    maxLeverage: 40,
+    szDecimals: 5,
     volatility: 0.00045,
   },
   {
@@ -41,8 +43,8 @@ const SEED_MARKETS: readonly SeedMarketSpec[] = [
     fundingRate: 0.0000108,
     openInterestUsd: 920_000_000,
     volume24hUsd: 2_310_000_000,
-    maxLeverage: 50,
-    szDecimals: 3,
+    maxLeverage: 25,
+    szDecimals: 4,
     volatility: 0.00055,
   },
   {
@@ -63,7 +65,7 @@ const SEED_MARKETS: readonly SeedMarketSpec[] = [
     fundingRate: 0.0000245,
     openInterestUsd: 380_000_000,
     volume24hUsd: 695_000_000,
-    maxLeverage: 20,
+    maxLeverage: 10,
     szDecimals: 2,
     volatility: 0.0009,
   },
@@ -74,7 +76,7 @@ const SEED_MARKETS: readonly SeedMarketSpec[] = [
     fundingRate: 0.0000081,
     openInterestUsd: 112_000_000,
     volume24hUsd: 245_000_000,
-    maxLeverage: 20,
+    maxLeverage: 10,
     szDecimals: 1,
     volatility: 0.00085,
   },
@@ -85,18 +87,18 @@ const SEED_MARKETS: readonly SeedMarketSpec[] = [
     fundingRate: 0.0000142,
     openInterestUsd: 186_000_000,
     volume24hUsd: 482_000_000,
-    maxLeverage: 20,
+    maxLeverage: 10,
     szDecimals: 1,
     volatility: 0.00085,
   },
   {
     coin: 'DOGE',
-    price: 0.3412,
+    price: 0.14825,
     change24hPct: -0.74,
     fundingRate: 0.0000095,
     openInterestUsd: 224_000_000,
     volume24hUsd: 530_000_000,
-    maxLeverage: 20,
+    maxLeverage: 10,
     szDecimals: 0,
     volatility: 0.00095,
   },
@@ -113,24 +115,12 @@ const SEED_MARKETS: readonly SeedMarketSpec[] = [
   },
 ];
 
-function roundToTick(price: number): number {
-  if (price >= 10_000) return Math.round(price * 2) / 2;
-  if (price >= 100) return Math.round(price * 100) / 100;
-  if (price >= 1) return Math.round(price * 10_000) / 10_000;
-  return Math.round(price * 100_000) / 100_000;
-}
+export const SUPPORTED_SIMULATED_COINS: readonly string[] = SEED_MARKETS.map((m) => m.coin);
 
-function getTickSize(price: number): number {
-  if (price >= 10_000) return 0.5;
-  if (price >= 100) return 0.05;
-  if (price >= 1) return 0.001;
-  return 0.0001;
-}
-
-function buildOrderBook(coin: string, mid: number): OrderBookSnapshot {
-  const tick = getTickSize(mid);
-  const baseBid = roundToTick(mid - tick);
-  const baseAsk = roundToTick(mid + tick);
+function buildOrderBook(coin: string, mid: number, szDecimals: number): OrderBookSnapshot {
+  const tick = getPriceTickSize(mid, szDecimals);
+  const baseBid = quantizePrice(Math.max(tick, mid - tick), szDecimals);
+  const baseAsk = quantizePrice(mid + tick, szDecimals);
   const depthScale = mid >= 10_000 ? 0.65 : mid >= 100 ? 12 : mid >= 1 ? 850 : 18_000;
 
   const bids: OrderBookLevel[] = [];
@@ -139,11 +129,12 @@ function buildOrderBook(coin: string, mid: number): OrderBookSnapshot {
   let askTotal = 0;
 
   for (let i = 0; i < 14; i++) {
-    const bidPrice = roundToTick(baseBid - i * tick * (1 + Math.floor(i / 5)));
-    const askPrice = roundToTick(baseAsk + i * tick * (1 + Math.floor(i / 5)));
+    const stepMult = 1 + Math.floor(i / 5);
+    const bidPrice = quantizePrice(Math.max(tick, baseBid - i * tick * stepMult), szDecimals);
+    const askPrice = quantizePrice(baseAsk + i * tick * stepMult, szDecimals);
     const levelWeight = 0.6 + ((i * 7) % 5) * 0.25 + Math.random() * 0.9;
-    const bidSize = Number((depthScale * levelWeight * (0.65 + Math.random() * 0.7)).toFixed(4));
-    const askSize = Number((depthScale * levelWeight * (0.65 + Math.random() * 0.7)).toFixed(4));
+    const bidSize = Number((depthScale * levelWeight * (0.65 + Math.random() * 0.7)).toFixed(Math.min(4, szDecimals + 1)));
+    const askSize = Number((depthScale * levelWeight * (0.65 + Math.random() * 0.7)).toFixed(Math.min(4, szDecimals + 1)));
     bidTotal = Number((bidTotal + bidSize).toFixed(4));
     askTotal = Number((askTotal + askSize).toFixed(4));
 
@@ -177,10 +168,29 @@ function buildOrderBook(coin: string, mid: number): OrderBookSnapshot {
   };
 }
 
+function bookToTopQuote(book: OrderBookSnapshot): TopQuote {
+  const bestBid = book.bids[0]?.price ?? book.midPrice;
+  const bestBidSize = book.bids[0]?.size ?? 0;
+  const bestAsk = book.asks[0]?.price ?? book.midPrice;
+  const bestAskSize = book.asks[0]?.size ?? 0;
+  return {
+    coin: book.coin,
+    bestBid,
+    bestBidSize,
+    bestAsk,
+    bestAskSize,
+    midPrice: book.midPrice,
+    spread: book.spread,
+    spreadPct: book.spreadPct,
+    timestamp: book.timestamp,
+  };
+}
+
 function generateHistoricalCandles(
   endPrice: number,
   timeframe: Timeframe,
   volatility: number,
+  szDecimals: number,
   count = 160,
 ): CandleBar[] {
   const stepSec = TIMEFRAME_SECONDS[timeframe];
@@ -189,7 +199,6 @@ function generateHistoricalCandles(
   const scale = Math.sqrt(stepSec / 60);
   const stepVol = volatility * Math.min(scale, 18);
 
-  // Walk backwards from endPrice then reverse so latest close matches current mark price
   const closes: number[] = new Array(count);
   closes[count - 1] = endPrice;
   for (let i = count - 2; i >= 0; i--) {
@@ -202,15 +211,20 @@ function generateHistoricalCandles(
   const bars: CandleBar[] = [];
   for (let i = 0; i < count; i++) {
     const time = latestBucket - (count - 1 - i) * stepSec;
-    const close = roundToTick(closes[i] ?? endPrice);
-    const open = i === 0 ? roundToTick(close * (1 - (Math.random() - 0.5) * stepVol)) : (bars[i - 1]?.close ?? close);
+    const close = quantizePrice(closes[i] ?? endPrice, szDecimals);
+    const open =
+      i === 0
+        ? quantizePrice(close * (1 - (Math.random() - 0.5) * stepVol), szDecimals)
+        : (bars[i - 1]?.close ?? close);
     const bodyMax = Math.max(open, close);
     const bodyMin = Math.min(open, close);
     const wickUp = Math.random() * stepVol * close * 0.85;
     const wickDown = Math.random() * stepVol * close * 0.85;
-    const high = roundToTick(bodyMax + wickUp);
-    const low = roundToTick(Math.max(bodyMin * 0.5, bodyMin - wickDown));
-    const volume = Number(((120 + Math.random() * 680) * (1 + Math.abs(close - open) / (close * stepVol + 1e-9))).toFixed(2));
+    const high = quantizePrice(bodyMax + wickUp, szDecimals);
+    const low = quantizePrice(Math.max(bodyMin * 0.5, bodyMin - wickDown), szDecimals);
+    const volume = Number(
+      ((120 + Math.random() * 680) * (1 + Math.abs(close - open) / (close * stepVol + 1e-9))).toFixed(2),
+    );
 
     bars.push({ time, open, high, low, close, volume });
   }
@@ -230,16 +244,22 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
   private latestCandle: CandleBar | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tradeCounter = 0;
-  private isFallback = false;
+  private readonly isFallback: boolean;
+  private readonly fallbackReason?: string;
 
-  constructor(options?: { fallback?: boolean }) {
+  constructor(options?: { fallback?: boolean; reason?: string }) {
     this.isFallback = Boolean(options?.fallback);
+    this.fallbackReason = options?.reason;
     for (const spec of SEED_MARKETS) {
+      const tick = getPriceTickSize(spec.price, spec.szDecimals);
       const prevDayPrice = spec.price / (1 + spec.change24hPct / 100);
       this.markets[spec.coin] = {
         coin: spec.coin,
         markPrice: spec.price,
         midPrice: spec.price,
+        lastPrice: spec.price,
+        bestBid: quantizePrice(Math.max(tick, spec.price - tick), spec.szDecimals),
+        bestAsk: quantizePrice(spec.price + tick, spec.szDecimals),
         prevDayPrice,
         change24hPct: spec.change24hPct,
         fundingRate: spec.fundingRate,
@@ -260,9 +280,11 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
 
     callbacks.onStatus(
       this.isFallback ? 'fallback_demo' : 'demo',
-      this.isFallback ? 'Live stream unavailable — running simulated demo feed' : undefined,
+      this.isFallback
+        ? this.fallbackReason ?? 'Live Hyperliquid stream unavailable — running Demo Feed (live paper account paused)'
+        : undefined,
     );
-    callbacks.onMarkets({ ...this.markets });
+    callbacks.onMarkets({ ...this.markets }, true);
     this.emitMarketBootstrap();
 
     this.tickTimer = setInterval(() => {
@@ -271,7 +293,11 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
   }
 
   subscribeMarket(coin: string, timeframe: Timeframe): void {
-    this.activeCoin = this.markets[coin] ? coin : this.activeCoin;
+    if (!this.markets[coin]) {
+      // Never silently publish another coin's depth/candles under an unsupported symbol
+      return;
+    }
+    this.activeCoin = coin;
     this.activeTimeframe = timeframe;
     this.emitMarketBootstrap();
   }
@@ -290,10 +316,19 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
     if (!market) return;
 
     const vol = this.vols[this.activeCoin] ?? 0.0006;
-    const candles = generateHistoricalCandles(market.markPrice, this.activeTimeframe, vol, 160);
+    const candles = generateHistoricalCandles(
+      market.markPrice,
+      this.activeTimeframe,
+      vol,
+      market.szDecimals,
+      160,
+    );
     this.latestCandle = candles[candles.length - 1] ?? null;
-    this.callbacks.onCandlesSnapshot(candles);
-    this.callbacks.onOrderBook(buildOrderBook(this.activeCoin, market.markPrice));
+    this.callbacks.onCandlesSnapshot(this.activeCoin, this.activeTimeframe, candles);
+
+    const book = buildOrderBook(this.activeCoin, market.markPrice, market.szDecimals);
+    this.callbacks.onOrderBook(book);
+    this.callbacks.onTopQuote(bookToTopQuote(book));
 
     const initialTrades: TradeTick[] = [];
     const now = Date.now();
@@ -303,61 +338,67 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
         id: `sim-${++this.tradeCounter}`,
         coin: this.activeCoin,
         side: Math.random() > 0.48 ? 'buy' : 'sell',
-        price: roundToTick(market.markPrice + jitter),
-        size: this.randomTradeSize(market.markPrice),
+        price: quantizePrice(Math.max(market.markPrice * 0.5, market.markPrice + jitter), market.szDecimals),
+        size: this.randomTradeSize(market.markPrice, market.szDecimals),
         timestamp: now - i * (350 + Math.floor(Math.random() * 900)),
       });
     }
-    this.callbacks.onTrades(initialTrades, true);
+    this.callbacks.onTrades(this.activeCoin, initialTrades, true);
   }
 
-  private randomTradeSize(price: number): number {
+  private randomTradeSize(price: number, szDecimals: number): number {
     const baseUsd = 250 + Math.pow(Math.random(), 2.2) * 45_000;
     const coins = baseUsd / Math.max(price, 0.001);
-    const digits = price >= 10_000 ? 4 : price >= 100 ? 3 : price >= 1 ? 2 : 0;
-    return Number(coins.toFixed(digits));
+    return Number(coins.toFixed(Math.min(4, szDecimals)));
   }
 
   private stepSimulation(): void {
     if (!this.callbacks) return;
 
+    const marks: Record<string, number> = {};
     const mids: Record<string, number> = {};
     for (const coin of Object.keys(this.markets)) {
       const m = this.markets[coin];
       if (!m) continue;
       const vol = this.vols[coin] ?? 0.0006;
       const shock = (Math.random() - 0.498) * vol * 0.65;
-      const nextPrice = roundToTick(Math.max(m.markPrice * 0.1, m.markPrice * (1 + shock)));
+      const nextPrice = quantizePrice(Math.max(m.markPrice * 0.1, m.markPrice * (1 + shock)), m.szDecimals);
+      const tick = getPriceTickSize(nextPrice, m.szDecimals);
       const change24hPct = m.prevDayPrice > 0 ? ((nextPrice - m.prevDayPrice) / m.prevDayPrice) * 100 : 0;
       this.markets[coin] = {
         ...m,
         markPrice: nextPrice,
         midPrice: nextPrice,
+        bestBid: quantizePrice(Math.max(tick, nextPrice - tick), m.szDecimals),
+        bestAsk: quantizePrice(nextPrice + tick, m.szDecimals),
         change24hPct,
       };
+      marks[coin] = nextPrice;
       mids[coin] = nextPrice;
     }
 
+    this.callbacks.onMarkPrices(marks);
     this.callbacks.onMids(mids);
 
     const activeMarket = this.markets[this.activeCoin];
     if (!activeMarket) return;
 
-    this.callbacks.onOrderBook(buildOrderBook(this.activeCoin, activeMarket.markPrice));
+    const book = buildOrderBook(this.activeCoin, activeMarket.markPrice, activeMarket.szDecimals);
+    this.callbacks.onOrderBook(book);
+    this.callbacks.onTopQuote(bookToTopQuote(book));
 
-    // Emit 1-2 live trades roughly every other tick
     if (Math.random() < 0.65) {
       const trade: TradeTick = {
         id: `sim-${++this.tradeCounter}`,
         coin: this.activeCoin,
         side: Math.random() > 0.49 ? 'buy' : 'sell',
         price: activeMarket.markPrice,
-        size: this.randomTradeSize(activeMarket.markPrice),
+        size: this.randomTradeSize(activeMarket.markPrice, activeMarket.szDecimals),
         timestamp: Date.now(),
       };
-      this.callbacks.onTrades([trade], false);
+      this.markets[this.activeCoin] = { ...activeMarket, lastPrice: trade.price };
+      this.callbacks.onTrades(this.activeCoin, [trade], false);
 
-      // Update active candle
       const stepSec = TIMEFRAME_SECONDS[this.activeTimeframe];
       const bucket = Math.floor(Date.now() / 1000 / stepSec) * stepSec;
       if (!this.latestCandle || bucket > this.latestCandle.time) {
@@ -379,7 +420,7 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
           volume: Number((this.latestCandle.volume + trade.size).toFixed(2)),
         };
       }
-      this.callbacks.onCandleUpdate({ ...this.latestCandle });
+      this.callbacks.onCandleUpdate(this.activeCoin, this.activeTimeframe, { ...this.latestCandle });
     }
   }
 }

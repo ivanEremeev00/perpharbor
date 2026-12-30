@@ -56,7 +56,9 @@ export function MobileWorkspace() {
       {/* Active View */}
       <div className="min-h-0 flex-1 w-full overflow-hidden">
         {activeTab === 'chart' && <ChartPanel />}
-        {activeTab === 'book' && <OrderBookPanel />}
+        {activeTab === 'book' && (
+          <OrderBookPanel onPricePicked={() => setActiveTab('trade')} />
+        )}
         {activeTab === 'trade' && <OrderTicketPanel />}
         {activeTab === 'positions' && <BottomDockPanel />}
       </div>

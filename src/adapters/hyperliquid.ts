@@ -7,6 +7,7 @@ import {
   type OrderBookLevel,
   type OrderBookSnapshot,
   type Timeframe,
+  type TopQuote,
   type TradeTick,
 } from './types';
 
@@ -58,12 +59,16 @@ interface HlTradeRaw {
 export type ParsedHlWsMessage =
   | { kind: 'allMids'; mids: Record<string, number> }
   | { kind: 'l2Book'; book: OrderBookSnapshot }
+  | { kind: 'bbo'; quote: TopQuote }
   | {
-      kind: 'bbo';
+      kind: 'activeAssetCtx';
       coin: string;
-      time: number;
-      bid: { price: number; size: number; orders: number } | null;
-      ask: { price: number; size: number; orders: number } | null;
+      markPrice: number;
+      midPrice: number;
+      prevDayPrice: number;
+      fundingRate: number;
+      openInterestUsd: number;
+      volume24hUsd: number;
     }
   | { kind: 'trades'; trades: TradeTick[] }
   | { kind: 'candle'; coin: string; interval: string; candle: CandleBar }
@@ -100,6 +105,9 @@ export function parseMetaAndAssetCtxs(payload: unknown): Record<string, MarketTi
       coin: asset.name,
       markPrice,
       midPrice,
+      lastPrice: midPrice,
+      bestBid: 0,
+      bestAsk: 0,
       prevDayPrice,
       change24hPct,
       fundingRate: toNum(ctx.funding),
@@ -176,6 +184,26 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
     return { kind: 'allMids', mids };
   }
 
+  if (channel === 'activeAssetCtx' && data && typeof data === 'object' && !Array.isArray(data)) {
+    const payload = data as { coin?: string; ctx?: HlAssetCtx };
+    if (!payload.coin || !payload.ctx) return { kind: 'ignore' };
+    const markPrice = toNum(payload.ctx.markPx);
+    if (markPrice <= 0) return { kind: 'ignore' };
+    const midPrice = toNum(payload.ctx.midPx, markPrice) || markPrice;
+    const prevDayPrice = toNum(payload.ctx.prevDayPx, markPrice);
+    const oiCoins = toNum(payload.ctx.openInterest);
+    return {
+      kind: 'activeAssetCtx',
+      coin: payload.coin,
+      markPrice,
+      midPrice,
+      prevDayPrice,
+      fundingRate: toNum(payload.ctx.funding),
+      openInterestUsd: oiCoins * markPrice,
+      volume24hUsd: toNum(payload.ctx.dayNtlVlm),
+    };
+  }
+
   if (channel === 'l2Book' && data && typeof data === 'object' && !Array.isArray(data)) {
     const bookData = data as {
       coin?: string;
@@ -217,21 +245,28 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
     }
     const rawBid = bboData.bbo[0];
     const rawAsk = bboData.bbo[1];
-    const bid =
-      rawBid && toNum(rawBid.px) > 0
-        ? { price: toNum(rawBid.px), size: toNum(rawBid.sz), orders: toNum(rawBid.n, 1) }
-        : null;
-    const ask =
-      rawAsk && toNum(rawAsk.px) > 0
-        ? { price: toNum(rawAsk.px), size: toNum(rawAsk.sz), orders: toNum(rawAsk.n, 1) }
-        : null;
-    if (!bid && !ask) return { kind: 'ignore' };
+    const bestBid = rawBid ? toNum(rawBid.px) : 0;
+    const bestBidSize = rawBid ? toNum(rawBid.sz) : 0;
+    const bestAsk = rawAsk ? toNum(rawAsk.px) : 0;
+    const bestAskSize = rawAsk ? toNum(rawAsk.sz) : 0;
+    if (bestBid <= 0 && bestAsk <= 0) return { kind: 'ignore' };
+
+    const midPrice = bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) / 2 : bestBid || bestAsk;
+    const spread = bestBid > 0 && bestAsk > 0 ? Math.max(0, bestAsk - bestBid) : 0;
+    const spreadPct = midPrice > 0 ? (spread / midPrice) * 100 : 0;
     return {
       kind: 'bbo',
-      coin: bboData.coin,
-      time: toNum(bboData.time, Date.now()),
-      bid,
-      ask,
+      quote: {
+        coin: bboData.coin,
+        bestBid,
+        bestBidSize,
+        bestAsk,
+        bestAskSize,
+        midPrice,
+        spread,
+        spreadPct,
+        timestamp: toNum(bboData.time, Date.now()),
+      },
     };
   }
 
@@ -279,6 +314,8 @@ export interface HyperliquidAdapterOptions {
   wsUrl?: string;
   maxReconnectAttempts?: number;
   connectTimeoutMs?: number;
+  restTimeoutMs?: number;
+  metaRefreshIntervalMs?: number;
   onFatalFallback?: (reason: string) => void;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => WebSocket;
@@ -292,6 +329,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private readonly wsUrl: string;
   private readonly maxReconnectAttempts: number;
   private readonly connectTimeoutMs: number;
+  private readonly restTimeoutMs: number;
+  private readonly metaRefreshIntervalMs: number;
   private readonly onFatalFallback?: (reason: string) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly wsFactory: (url: string) => WebSocket;
@@ -302,21 +341,36 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private activeTimeframe: Timeframe = '15m';
   private subscribedCoin: string | null = null;
   private subscribedTimeframe: Timeframe | null = null;
+
+  // Connection lifecycle & idempotency guards (P1-04, P1-05)
+  private sessionId = 0;
+  private socketSeq = 0;
+  private activeSocketId = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private metaRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
-  private requestGen = 0;
+
+  // Independent cancellation tokens for metadata vs candle snapshots (P1-04)
+  private metaGen = 0;
+  private metaAbort: AbortController | null = null;
+  private candleGen = 0;
+  private candleAbort: AbortController | null = null;
+
   private disposed = true;
-  private hasReceivedLiveData = false;
-  private lastBook: OrderBookSnapshot | null = null;
+  private hasReceivedAnyLiveData = false;
+  private hasConnectedBefore = false;
+  private hasReceivedMeta = false;
+  private marketsCache: Record<string, MarketTicker> = {};
 
   constructor(options?: HyperliquidAdapterOptions) {
     this.infoUrl = options?.infoUrl ?? HYPERLIQUID_INFO_URL;
     this.wsUrl = options?.wsUrl ?? HYPERLIQUID_WS_URL;
     this.maxReconnectAttempts = options?.maxReconnectAttempts ?? 3;
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 6500;
+    this.restTimeoutMs = options?.restTimeoutMs ?? 6000;
+    this.metaRefreshIntervalMs = options?.metaRefreshIntervalMs ?? 5000;
     this.onFatalFallback = options?.onFatalFallback;
     this.fetchImpl = options?.fetchImpl ?? ((...args) => globalThis.fetch(...args));
     this.wsFactory = options?.webSocketFactory ?? ((url) => new WebSocket(url));
@@ -325,21 +379,27 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   connect(coin: string, timeframe: Timeframe, callbacks: FeedCallbacks): void {
     this.disconnect();
     this.disposed = false;
+    this.sessionId += 1;
+    const currentSession = this.sessionId;
     this.callbacks = callbacks;
     this.activeCoin = coin;
     this.activeTimeframe = timeframe;
     this.reconnectAttempts = 0;
-    this.hasReceivedLiveData = false;
+    this.hasReceivedAnyLiveData = false;
+    this.hasConnectedBefore = false;
+    this.hasReceivedMeta = false;
+    this.marketsCache = {};
 
     callbacks.onStatus('connecting');
-    void this.bootstrapRest(coin, timeframe);
-    this.openSocket();
+    void this.bootstrapRest(currentSession, coin, timeframe);
+    this.openSocket(currentSession);
 
+    // Refresh metaAndAssetCtxs periodically so ALL coins have fresh markPx independent of active tab (P1-06)
     this.metaRefreshTimer = setInterval(() => {
-      if (!this.disposed) {
-        void this.fetchMeta();
+      if (!this.disposed && currentSession === this.sessionId) {
+        void this.fetchMeta(currentSession, false);
       }
-    }, 15_000);
+    }, this.metaRefreshIntervalMs);
   }
 
   subscribeMarket(coin: string, timeframe: Timeframe): void {
@@ -350,20 +410,26 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.activeTimeframe = timeframe;
 
     if (prevCoin !== coin || prevTf !== timeframe) {
-      if (prevCoin !== coin) {
-        this.lastBook = null;
-      }
       this.syncSubscriptions();
-      void this.fetchCandles(coin, timeframe);
+      void this.fetchCandles(this.sessionId, coin, timeframe);
     }
   }
 
   disconnect(): void {
     this.disposed = true;
-    this.requestGen += 1;
+    this.sessionId += 1;
+    this.activeSocketId = 0;
     this.callbacks = null;
     this.subscribedCoin = null;
     this.subscribedTimeframe = null;
+
+    this.metaGen += 1;
+    this.metaAbort?.abort();
+    this.metaAbort = null;
+
+    this.candleGen += 1;
+    this.candleAbort?.abort();
+    this.candleAbort = null;
 
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -382,214 +448,326 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       this.pingTimer = null;
     }
     if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
       try {
-        this.ws.onopen = null;
-        this.ws.onmessage = null;
-        this.ws.onerror = null;
-        this.ws.onclose = null;
-        this.ws.close();
+        sock.onopen = null;
+        sock.onmessage = null;
+        sock.onerror = null;
+        sock.onclose = null;
+        sock.close();
       } catch {
         // ignore close errors
       }
-      this.ws = null;
     }
   }
 
-  private async bootstrapRest(coin: string, timeframe: Timeframe): Promise<void> {
-    const okMeta = await this.fetchMeta();
-    const okCandles = await this.fetchCandles(coin, timeframe);
-    if (!okMeta && !okCandles && !this.hasReceivedLiveData && !this.disposed) {
-      this.triggerFallback('Hyperliquid REST API unreachable');
-    }
-  }
+  private async fetchWithTimeout(
+    body: unknown,
+    controller: AbortController,
+  ): Promise<Response> {
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.restTimeoutMs);
 
-  private async fetchMeta(): Promise<boolean> {
-    const gen = this.requestGen;
     try {
-      const res = await this.fetchImpl(this.infoUrl, {
+      return await this.fetchImpl(this.infoUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
+        body: JSON.stringify(body),
+        signal: controller.signal,
       });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async bootstrapRest(session: number, coin: string, timeframe: Timeframe): Promise<void> {
+    // Run metadata and initial candles in parallel with independent cancellation tokens (P1-04)
+    const [okMeta, okCandles] = await Promise.all([
+      this.fetchMeta(session, true),
+      this.fetchCandles(session, coin, timeframe),
+    ]);
+
+    if (
+      !okMeta &&
+      !okCandles &&
+      !this.hasReceivedAnyLiveData &&
+      !this.disposed &&
+      session === this.sessionId
+    ) {
+      this.triggerFallback(session, 'Hyperliquid REST API unreachable');
+    }
+  }
+
+  private async fetchMeta(session: number, replaceUniverse: boolean): Promise<boolean> {
+    if (this.disposed || session !== this.sessionId) return false;
+    const gen = ++this.metaGen;
+    this.metaAbort?.abort();
+    const controller = new AbortController();
+    this.metaAbort = controller;
+
+    try {
+      const res = await this.fetchWithTimeout({ type: 'metaAndAssetCtxs' }, controller);
       if (!res.ok) return false;
       const json: unknown = await res.json();
-      if (this.disposed || gen !== this.requestGen || !this.callbacks) return false;
+      if (this.disposed || session !== this.sessionId || gen !== this.metaGen || !this.callbacks) {
+        return false;
+      }
       const markets = parseMetaAndAssetCtxs(json);
       if (Object.keys(markets).length > 0) {
-        this.callbacks.onMarkets(markets);
+        this.marketsCache = markets;
+        const marks: Record<string, number> = {};
+        for (const [k, m] of Object.entries(markets)) {
+          marks[k] = m.markPrice;
+        }
+        this.callbacks.onMarkets(markets, replaceUniverse && !this.hasReceivedMeta);
+        this.hasReceivedMeta = true;
+        this.callbacks.onMarkPrices(marks);
         return true;
       }
       return false;
     } catch {
       return false;
+    } finally {
+      if (this.metaAbort === controller) {
+        this.metaAbort = null;
+      }
     }
   }
 
-  private async fetchCandles(coin: string, timeframe: Timeframe): Promise<boolean> {
-    const gen = ++this.requestGen;
+  private async fetchCandles(session: number, coin: string, timeframe: Timeframe): Promise<boolean> {
+    if (this.disposed || session !== this.sessionId) return false;
+    const gen = ++this.candleGen;
+    this.candleAbort?.abort();
+    const controller = new AbortController();
+    this.candleAbort = controller;
+
     const stepMs = TIMEFRAME_SECONDS[timeframe] * 1000;
     const endTime = Date.now();
     const startTime = endTime - stepMs * 180;
 
     try {
-      const res = await this.fetchImpl(this.infoUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await this.fetchWithTimeout(
+        {
           type: 'candleSnapshot',
           req: { coin, interval: timeframe, startTime, endTime },
-        }),
-      });
+        },
+        controller,
+      );
       if (!res.ok) return false;
       const json: unknown = await res.json();
-      if (this.disposed || gen !== this.requestGen || !this.callbacks) return false;
+      if (
+        this.disposed ||
+        session !== this.sessionId ||
+        gen !== this.candleGen ||
+        coin !== this.activeCoin ||
+        timeframe !== this.activeTimeframe ||
+        !this.callbacks
+      ) {
+        return false;
+      }
       const candles = parseCandleSnapshot(json);
       if (candles.length > 0) {
-        this.callbacks.onCandlesSnapshot(candles);
+        this.callbacks.onCandlesSnapshot(coin, timeframe, candles);
         return true;
       }
       return false;
     } catch {
       return false;
+    } finally {
+      if (this.candleAbort === controller) {
+        this.candleAbort = null;
+      }
     }
   }
 
-  private openSocket(): void {
-    if (this.disposed) return;
+  private openSocket(session: number): void {
+    if (this.disposed || session !== this.sessionId) return;
 
-    try {
-      this.ws = this.wsFactory(this.wsUrl);
-    } catch {
-      this.handleDisconnect('WebSocket initialization failed');
-      return;
+    // Clear any leftover timers before opening a new socket
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.connectTimeoutTimer !== null) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
     }
 
-    this.connectTimeoutTimer = setTimeout(() => {
-      if (!this.disposed && this.ws && this.ws.readyState !== WebSocket.OPEN) {
-        try {
-          this.ws.close();
-        } catch {
-          // ignore
-        }
-        this.handleDisconnect('WebSocket connection timed out');
-      }
-    }, this.connectTimeoutMs);
+    const socketId = ++this.socketSeq;
+    this.activeSocketId = socketId;
+    let terminated = false;
+    let receivedValidFrame = false;
 
-    this.ws.onopen = () => {
-      if (this.disposed) return;
+    const terminateSocket = (reason: string) => {
+      if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId) {
+        return;
+      }
+      terminated = true;
+
       if (this.connectTimeoutTimer !== null) {
         clearTimeout(this.connectTimeoutTimer);
         this.connectTimeoutTimer = null;
       }
-      this.reconnectAttempts = 0;
+      if (this.pingTimer !== null) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+
+      if (this.ws) {
+        const oldSock = this.ws;
+        this.ws = null;
+        try {
+          oldSock.onopen = null;
+          oldSock.onmessage = null;
+          oldSock.onerror = null;
+          oldSock.onclose = null;
+          oldSock.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+
+      this.scheduleReconnect(session, reason);
+    };
+
+    let sock: WebSocket;
+    try {
+      sock = this.wsFactory(this.wsUrl);
+      this.ws = sock;
+    } catch {
+      terminateSocket('WebSocket initialization failed');
+      return;
+    }
+
+    this.connectTimeoutTimer = setTimeout(() => {
+      if (!terminated && socketId === this.activeSocketId && sock.readyState !== WebSocket.OPEN) {
+        terminateSocket('WebSocket connection timed out');
+      }
+    }, this.connectTimeoutMs);
+
+    sock.onopen = () => {
+      if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId) {
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (this.connectTimeoutTimer !== null) {
+        clearTimeout(this.connectTimeoutTimer);
+        this.connectTimeoutTimer = null;
+      }
       this.subscribedCoin = null;
       this.subscribedTimeframe = null;
-      this.callbacks?.onStatus('live');
 
       this.sendJson({ method: 'subscribe', subscription: { type: 'allMids' } });
       this.syncSubscriptions();
 
+      // On reconnect, backfill any missed candles & fresh mark prices (P2-07)
+      if (this.hasConnectedBefore) {
+        void this.fetchCandles(session, this.activeCoin, this.activeTimeframe);
+        void this.fetchMeta(session, false);
+      }
+      this.hasConnectedBefore = true;
+
       if (this.pingTimer !== null) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        if (this.ws === sock && sock.readyState === WebSocket.OPEN) {
           this.sendJson({ method: 'ping' });
         }
       }, 25_000);
     };
 
-    this.ws.onmessage = (event: MessageEvent) => {
-      if (this.disposed || !this.callbacks) return;
+    sock.onmessage = (event: MessageEvent) => {
+      if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId || !this.callbacks) {
+        return;
+      }
       const parsed = parseHlWsMessage(event.data);
       if (parsed.kind === 'ignore') return;
-      this.hasReceivedLiveData = true;
+
+      // Require fresh valid market-data frames before declaring healthy and resetting retry budget (P1-05)
+      if (!receivedValidFrame) {
+        receivedValidFrame = true;
+        this.hasReceivedAnyLiveData = true;
+        this.reconnectAttempts = 0;
+        this.callbacks.onStatus('live');
+      }
 
       if (parsed.kind === 'allMids') {
         this.callbacks.onMids(parsed.mids);
+      } else if (parsed.kind === 'activeAssetCtx') {
+        this.callbacks.onMarkPrices({ [parsed.coin]: parsed.markPrice });
+        const prev = this.marketsCache[parsed.coin];
+        if (prev) {
+          const change24hPct =
+            parsed.prevDayPrice > 0
+              ? ((parsed.markPrice - parsed.prevDayPrice) / parsed.prevDayPrice) * 100
+              : prev.change24hPct;
+          const updated: MarketTicker = {
+            ...prev,
+            markPrice: parsed.markPrice,
+            midPrice: parsed.midPrice,
+            prevDayPrice: parsed.prevDayPrice,
+            change24hPct,
+            fundingRate: parsed.fundingRate,
+            openInterestUsd: parsed.openInterestUsd,
+            volume24hUsd: parsed.volume24hUsd,
+          };
+          this.marketsCache[parsed.coin] = updated;
+          this.callbacks.onMarkets({ [parsed.coin]: updated }, false);
+        }
       } else if (parsed.kind === 'l2Book') {
         if (parsed.book.coin === this.activeCoin) {
-          this.lastBook = parsed.book;
+          // Keep full L2 ladder authoritative (P1-03)
           this.callbacks.onOrderBook(parsed.book);
-          if (parsed.book.midPrice > 0) {
-            this.callbacks.onMids({ [parsed.book.coin]: parsed.book.midPrice });
+          const bestBid = parsed.book.bids[0]?.price ?? 0;
+          const bestAsk = parsed.book.asks[0]?.price ?? 0;
+          if (bestBid > 0 || bestAsk > 0) {
+            this.callbacks.onTopQuote({
+              coin: parsed.book.coin,
+              bestBid,
+              bestBidSize: parsed.book.bids[0]?.size ?? 0,
+              bestAsk,
+              bestAskSize: parsed.book.asks[0]?.size ?? 0,
+              midPrice: parsed.book.midPrice,
+              spread: parsed.book.spread,
+              spreadPct: parsed.book.spreadPct,
+              timestamp: parsed.book.timestamp,
+            });
           }
         }
       } else if (parsed.kind === 'bbo') {
-        if (parsed.coin === this.activeCoin) {
-          const bidPx = parsed.bid?.price ?? this.lastBook?.bids[0]?.price ?? 0;
-          const askPx = parsed.ask?.price ?? this.lastBook?.asks[0]?.price ?? 0;
-          const mid = bidPx > 0 && askPx > 0 ? (bidPx + askPx) / 2 : bidPx || askPx;
-          if (mid > 0) {
-            this.callbacks.onMids({ [parsed.coin]: mid });
-          }
-          if (this.lastBook && this.lastBook.coin === parsed.coin) {
-            const rawBids = parsed.bid
-              ? [
-                  { price: parsed.bid.price, size: parsed.bid.size, total: 0, orders: parsed.bid.orders },
-                  ...this.lastBook.bids.filter((lvl) => lvl.price < parsed.bid!.price),
-                ].slice(0, 16)
-              : this.lastBook.bids;
-
-            const rawAsks = parsed.ask
-              ? [
-                  { price: parsed.ask.price, size: parsed.ask.size, total: 0, orders: parsed.ask.orders },
-                  ...this.lastBook.asks.filter((lvl) => lvl.price > parsed.ask!.price),
-                ].slice(0, 16)
-              : this.lastBook.asks;
-
-            let bidAcc = 0;
-            const nextBids = rawBids.map((lvl) => {
-              bidAcc += lvl.size;
-              return { ...lvl, total: bidAcc };
-            });
-            let askAcc = 0;
-            const nextAsks = rawAsks.map((lvl) => {
-              askAcc += lvl.size;
-              return { ...lvl, total: askAcc };
-            });
-            const spread = bidPx > 0 && askPx > 0 ? Math.max(0, askPx - bidPx) : this.lastBook.spread;
-            const spreadPct = mid > 0 ? (spread / mid) * 100 : this.lastBook.spreadPct;
-            this.lastBook = {
-              ...this.lastBook,
-              bids: nextBids,
-              asks: nextAsks,
-              midPrice: mid || this.lastBook.midPrice,
-              spread,
-              spreadPct,
-              timestamp: parsed.time,
-            };
-            this.callbacks.onOrderBook(this.lastBook);
-          }
+        if (parsed.quote.coin === this.activeCoin) {
+          // BBO updates ONLY the separately timestamped top quote; never prunes L2 depth (P1-03)
+          this.callbacks.onTopQuote(parsed.quote);
         }
       } else if (parsed.kind === 'trades') {
         const filtered = parsed.trades.filter((t) => t.coin === this.activeCoin);
         if (filtered.length > 0) {
-          this.callbacks.onTrades(filtered, false);
-          const newest = filtered[filtered.length - 1];
-          if (newest && newest.price > 0) {
-            this.callbacks.onMids({ [newest.coin]: newest.price });
-          }
+          this.callbacks.onTrades(this.activeCoin, filtered, false);
         }
       } else if (parsed.kind === 'candle') {
-        if (
-          (!parsed.coin || parsed.coin === this.activeCoin) &&
-          (!parsed.interval || parsed.interval === this.activeTimeframe)
-        ) {
-          this.callbacks.onCandleUpdate(parsed.candle);
+        const candleCoin = parsed.coin || this.activeCoin;
+        const candleTf = (parsed.interval || this.activeTimeframe) as Timeframe;
+        if (candleCoin === this.activeCoin && candleTf === this.activeTimeframe) {
+          this.callbacks.onCandleUpdate(candleCoin, candleTf, parsed.candle);
         }
       }
     };
 
-    this.ws.onerror = () => {
-      // onclose handles reconnect / fallback cleanly
+    sock.onerror = () => {
+      // Let onclose handle teardown cleanly, or timeout if handshake stalls
     };
 
-    this.ws.onclose = () => {
-      if (this.disposed) return;
-      if (this.pingTimer !== null) {
-        clearInterval(this.pingTimer);
-        this.pingTimer = null;
-      }
-      this.handleDisconnect('Hyperliquid WebSocket disconnected');
+    sock.onclose = () => {
+      terminateSocket('Hyperliquid WebSocket disconnected');
     };
   }
 
@@ -608,6 +786,10 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       this.sendJson({
         method: 'unsubscribe',
         subscription: { type: 'trades', coin: this.subscribedCoin },
+      });
+      this.sendJson({
+        method: 'unsubscribe',
+        subscription: { type: 'activeAssetCtx', coin: this.subscribedCoin },
       });
     }
 
@@ -639,6 +821,10 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
         method: 'subscribe',
         subscription: { type: 'trades', coin: this.activeCoin },
       });
+      this.sendJson({
+        method: 'subscribe',
+        subscription: { type: 'activeAssetCtx', coin: this.activeCoin },
+      });
     }
 
     if (
@@ -669,28 +855,33 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     }
   }
 
-  private handleDisconnect(reason: string): void {
-    if (this.disposed) return;
-    if (this.connectTimeoutTimer !== null) {
-      clearTimeout(this.connectTimeoutTimer);
-      this.connectTimeoutTimer = null;
+  private scheduleReconnect(session: number, reason: string): void {
+    if (this.disposed || session !== this.sessionId) return;
+
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
 
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      this.triggerFallback(reason);
+      this.triggerFallback(session, reason);
       return;
     }
 
     this.reconnectAttempts += 1;
     const delayMs = Math.min(8000, 1000 * Math.pow(2, this.reconnectAttempts - 1));
-    this.callbacks?.onStatus('reconnecting', `${reason} (retry ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
+    this.callbacks?.onStatus(
+      'reconnecting',
+      `${reason} — live paper execution paused (retry ${this.reconnectAttempts}/${this.maxReconnectAttempts})`,
+    );
     this.reconnectTimer = setTimeout(() => {
-      this.openSocket();
+      this.reconnectTimer = null;
+      this.openSocket(session);
     }, delayMs);
   }
 
-  private triggerFallback(reason: string): void {
-    if (this.disposed) return;
+  private triggerFallback(session: number, reason: string): void {
+    if (this.disposed || session !== this.sessionId) return;
     const cb = this.onFatalFallback;
     this.disconnect();
     cb?.(reason);

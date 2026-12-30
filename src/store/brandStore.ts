@@ -1,5 +1,10 @@
 import { create } from 'zustand';
-import { brandConfig, type ThemeId } from '../config/brand.config';
+import {
+  brandConfig,
+  clampBuilderFeeBps,
+  sanitizeSingleLineText,
+  type ThemeId,
+} from '../config/brand.config';
 import { getAccentContrastText, isValidThemeId, THEMES } from '../config/themes';
 
 const STORAGE_KEY = 'perpharbor.brand.v1';
@@ -23,17 +28,25 @@ function loadPersistedBrand(): PersistedBrand {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<PersistedBrand>;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
+    const obj = parsed as Record<string, unknown>;
     return {
-      brandName: typeof parsed.brandName === 'string' && parsed.brandName.trim() ? parsed.brandName : defaults.brandName,
-      themeId: typeof parsed.themeId === 'string' && isValidThemeId(parsed.themeId) ? parsed.themeId : defaults.themeId,
+      brandName:
+        typeof obj.brandName === 'string'
+          ? sanitizeSingleLineText(obj.brandName, defaults.brandName).slice(0, 48)
+          : defaults.brandName,
+      themeId:
+        typeof obj.themeId === 'string' && isValidThemeId(obj.themeId)
+          ? obj.themeId
+          : defaults.themeId,
       accentColor:
-        typeof parsed.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(parsed.accentColor)
-          ? parsed.accentColor
+        typeof obj.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(obj.accentColor)
+          ? obj.accentColor
           : defaults.accentColor,
       builderFeeBps:
-        typeof parsed.builderFeeBps === 'number' && Number.isFinite(parsed.builderFeeBps)
-          ? Math.min(Math.max(parsed.builderFeeBps, 0), 25)
+        typeof obj.builderFeeBps === 'number' && Number.isFinite(obj.builderFeeBps)
+          ? clampBuilderFeeBps(obj.builderFeeBps)
           : defaults.builderFeeBps,
     };
   } catch {
@@ -52,9 +65,10 @@ function persistBrand(state: PersistedBrand): void {
 
 export function applyBrandThemeToDocument(themeId: ThemeId, accentColor: string, brandName: string): void {
   if (typeof document === 'undefined') return;
-  const theme = THEMES[themeId];
+  const safeThemeId: ThemeId = isValidThemeId(themeId) ? themeId : brandConfig.defaultTheme;
+  const theme = THEMES[safeThemeId];
   const root = document.documentElement;
-  root.setAttribute('data-theme', themeId);
+  root.setAttribute('data-theme', safeThemeId);
   root.style.colorScheme = theme.colorScheme;
 
   const vars: Record<string, string> = {
@@ -83,7 +97,8 @@ export function applyBrandThemeToDocument(themeId: ThemeId, accentColor: string,
     root.style.setProperty(key, value);
   }
 
-  document.title = `${brandName.trim() || brandConfig.brandName} — ${brandConfig.tagline}`;
+  const safeTitle = sanitizeSingleLineText(brandName, brandConfig.brandName);
+  document.title = `${safeTitle} — ${brandConfig.tagline}`;
 }
 
 export interface BrandState extends PersistedBrand {
@@ -93,6 +108,7 @@ export interface BrandState extends PersistedBrand {
   setAccentColor: (color: string) => void;
   setBuilderFeeBps: (bps: number) => void;
   setDrawerOpen: (open: boolean) => void;
+  reloadFromStorage: () => void;
   resetBrand: () => void;
 }
 
@@ -103,7 +119,8 @@ export const useBrandStore = create<BrandState>((set, get) => ({
   drawerOpen: false,
 
   setBrandName: (brandName) => {
-    set({ brandName });
+    const cleaned = brandName.replace(/[\r\n\t]+/g, ' ').slice(0, 48);
+    set({ brandName: cleaned });
     const s = get();
     persistBrand({
       brandName: s.brandName,
@@ -115,6 +132,7 @@ export const useBrandStore = create<BrandState>((set, get) => ({
   },
 
   setThemeId: (themeId, syncDefaultAccent = true) => {
+    if (!isValidThemeId(themeId)) return;
     const nextAccent = syncDefaultAccent ? THEMES[themeId].defaultAccent : get().accentColor;
     set({ themeId, accentColor: nextAccent });
     const s = get();
@@ -141,7 +159,7 @@ export const useBrandStore = create<BrandState>((set, get) => ({
   },
 
   setBuilderFeeBps: (bps) => {
-    const clamped = Math.min(Math.max(Number.isFinite(bps) ? bps : 0, 0), 25);
+    const clamped = clampBuilderFeeBps(bps);
     set({ builderFeeBps: clamped });
     const s = get();
     persistBrand({
@@ -153,6 +171,12 @@ export const useBrandStore = create<BrandState>((set, get) => ({
   },
 
   setDrawerOpen: (drawerOpen) => set({ drawerOpen }),
+
+  reloadFromStorage: () => {
+    const loaded = loadPersistedBrand();
+    set(loaded);
+    applyBrandThemeToDocument(loaded.themeId, loaded.accentColor, loaded.brandName);
+  },
 
   resetBrand: () => {
     const defaults: PersistedBrand = {

@@ -6,16 +6,19 @@ A clean-room, production-grade, MIT-licensed starter kit for launching branded *
 
 ## Highlights
 
-- **100% Permissive OSS Stack:** Vite + React 19 + TypeScript (`strict: true`) + Tailwind CSS v4 + Zustand + [`lightweight-charts`](https://github.com/tradingview/lightweight-charts) (Apache-2.0) + [`dockview`](https://github.com/mathuo/dockview) (MIT) + `lucide-react` (ISC).
-- **Single-File White-Label Config (`src/config/brand.config.ts`):** Brand name, monogram, theme preset, accent color, Hyperliquid Builder Code address & fee bps, curated markets, and external CTAs live in one file.
-- **Live `Try Your Brand` Panel:** Let prospective buyers or stakeholders test their own exchange name, switch between 4 institutional themes (**Obsidian Amber**, **Hyper Emerald**, **Editorial Light**, **Cobalt Pro**), tune accent colors & Builder Fee bps live, and copy a ready `brand.config.ts` snippet in 1 click.
+- **Permissive Runtime OSS Stack:** All bundled browser runtime dependencies (`react`, `react-dom`, `scheduler`, `zustand`, `lightweight-charts`, `fancy-canvas`, `dockview`, `dockview-core`, `dockview-react`, `lucide-react`) are licensed under **MIT, Apache-2.0, or ISC**. Third-party copyright, license, and TradingView attribution notices are shipped in [`public/THIRD_PARTY_NOTICES.txt`](public/THIRD_PARTY_NOTICES.txt) (emitted to `dist/THIRD_PARTY_NOTICES.txt` and linked in the UI).
+  - *Build-time dev tooling note:* Development/build-only packages in `devDependencies` (Vite, Tailwind CSS v4 / Lightning CSS, Vitest toolchain) include build-only transitive packages under MPL-2.0 (`lightningcss`) and BlueOak-1.0.0 (`graceful-fs`, `lru-cache`). They execute only at build/test time and are not redistributed in the built browser bundle.
+- **Single-File White-Label Config (`src/config/brand.config.ts`):** Brand name, monogram, theme preset, accent color, curated markets, and optional Hyperliquid Builder Code settings live in one file. Ships with neutral defaults (`builderAddress: ""`, `builderFeeBps: 0`); hosted demos can opt in via `VITE_BUILDER_ADDRESS` and `VITE_BUILDER_FEE_BPS` (capped at Hyperliquid's `10 bps` perp builder limit).
+- **Live `Try Your Brand` Panel:** Let prospective buyers or stakeholders test their own exchange name, switch between 4 institutional themes (**Obsidian Amber**, **Hyper Emerald**, **Editorial Light**, **Cobalt Pro**), tune accent colors & Builder Fee bps (`0–10 bps`) live, and copy a valid, compiler-checked `brand.config.ts` snippet in 1 click.
 - **Pluggable Exchange Feed Adapter (`src/adapters/`):**
-  - `HyperliquidPublicAdapter` connects directly from the browser to Hyperliquid mainnet REST (`metaAndAssetCtxs`, `candleSnapshot`) and WebSocket (`l2Book`, `trades`, `allMids`, `candle`) with clean resubscription, exponential backoff, and automatic fallback.
+  - `HyperliquidPublicAdapter` connects directly from the browser to Hyperliquid mainnet REST (`metaAndAssetCtxs`, `candleSnapshot`) and WebSocket (`allMids`, `l2Book`, `bbo`, `trades`, `candle`, `activeAssetCtx`) with session/symbol/interval-scoped cancellation, bounded request timeouts, idempotent reconnect backoff, authoritative L2 depth (separate BBO top quote), and reconnect candle backfill.
   - `SimulatedFeedAdapter` powers offline/demo mode with 120ms orderbook depth ticks, live trade tape, and multi-timeframe OHLCV candles.
+- **Isolated Paper Execution Engine (`src/engine/`):**
+  - Separate persisted `$10,000` paper accounts per feed source (`Live HL` vs `Demo`) — switching feeds or experiencing a live outage never liquidates or settles Live paper positions at Demo prices.
+  - Hyperliquid single-tier isolated liquidation math (`mmr = 1 / (2 * maxLeverage)` with side-specific denominator), Hyperliquid Tier-0 fee schedule (`4.5 bps` taker / `1.5 bps` maker + optional `0–10 bps` builder fee), strict side/entry TP/SL bracket validation with gap-through fill pricing, marketable-limit immediate taker execution, FIFO price-time priority for resting limits with snapshotted fee terms, atomic preflighted Reverse, and unified isolated close settlement.
 - **Full Institutional Trade Screen:**
-  - Desktop (`>= 900px`): Draggable/resizable `dockview` 4-panel workspace persisted to `localStorage` (Chart, Order Book & Trades, Order Ticket, Positions / Open Orders / Trade History) with 1-click Reset Layout.
-  - Mobile (`< 900px`): Zero-overflow tabbed layout (`Chart`, `Order Book`, `Trade`, `Positions`).
-  - Zero-wallet **Paper Execution Engine** ($10,000 persisted starting equity, Market & Limit orders, click-book-to-fill Limit price, live ticking uPnL/ROE%, chart horizontal Entry / Est. Liq / TP / SL lines, automatic limit fills & TP/SL triggers, Close & Reverse).
+  - Desktop (`>= 900px`): Draggable/resizable `dockview` 4-panel workspace persisted to `localStorage` with 1-click Reset Layout.
+  - Mobile (`< 900px`): Zero-overflow tabbed layout (`Chart`, `Order Book`, `Trade`, `Positions`) with cross-tab click-to-limit handoff.
 
 ## Quick Start
 
@@ -28,28 +31,28 @@ npm run dev
 
 ```bash
 npm run typecheck   # tsc --noEmit (strict mode)
-npm test            # Vitest unit test suite
-npm run build       # Production bundle in dist/
+npm test            # Vitest unit & regression test suite
+npm run build       # Production bundle + dist/THIRD_PARTY_NOTICES.txt
 npm run preview     # Serve dist/ locally
 ```
 
 ## White-Label Customization
 
-Edit [`src/config/brand.config.ts`](src/config/brand.config.ts):
+Edit [`src/config/brand.config.ts`](src/config/brand.config.ts) (or set `VITE_BUILDER_ADDRESS` and `VITE_BUILDER_FEE_BPS` for hosted deployments):
 
 ```ts
 export const brandConfig: BrandConfig = {
-  brandName: 'YourDex',
-  tagline: 'Institutional Perpetual Futures Terminal',
-  logoAccent: 'YD',
-  defaultTheme: 'obsidian', // 'obsidian' | 'emerald' | 'editorial' | 'cobalt'
-  accentColor: '#f59e0b',
-  builderAddress: '0x...',
-  builderFeeBps: 3, // 0.03%
-  defaultMarkets: ['BTC', 'ETH', 'SOL', 'HYPE', 'ARB', 'SUI', 'DOGE', 'XRP'],
-  ctaLabel: 'White-Label',
-  ctaUrl: 'https://tgharbor.fyi/services/hyperliquid-trading-bots/',
-  githubUrl: 'https://github.com/ivanEremeev00/perpharbor',
+  brandName: "YourDex",
+  tagline: "Institutional Perpetual Futures Terminal",
+  logoAccent: "YD",
+  defaultTheme: "obsidian", // "obsidian" | "emerald" | "editorial" | "cobalt"
+  accentColor: "#f59e0b",
+  builderAddress: "",       // optional 0x... Hyperliquid builder address
+  builderFeeBps: 0,         // 0..10 bps (0.00%..0.10%)
+  defaultMarkets: ["BTC", "ETH", "SOL", "HYPE", "ARB", "SUI", "DOGE", "XRP"],
+  ctaLabel: "White-Label",
+  ctaUrl: "https://tgharbor.fyi/services/hyperliquid-trading-bots/",
+  githubUrl: "https://github.com/ivanEremeev00/perpharbor",
 };
 ```
 
@@ -67,36 +70,6 @@ export interface MarketFeedAdapter {
 }
 ```
 
-## Architecture
+## License & Notices
 
-```text
-src/
-├── config/
-│   ├── brand.config.ts      # Single-file white-label configuration + snippet export
-│   └── themes.ts            # 4 curated institutional themes (3 dark + warm editorial light)
-├── adapters/
-│   ├── types.ts             # Pluggable MarketFeedAdapter interface & domain types
-│   ├── hyperliquid.ts       # Hyperliquid public REST + WS adapter & parsers
-│   ├── simulated.ts         # Deterministic-feel live perpetual futures simulator
-│   └── index.ts             # Resilient feed controller with automatic fallback
-├── engine/
-│   ├── perpMath.ts          # Pure perpetual margin, liquidation, PnL, ROE%, fee math
-│   └── paperStore.ts        # Persisted paper execution store (market/limit/TP/SL/reverse)
-├── store/
-│   ├── brandStore.ts        # Live white-label state + CSS custom property bridge
-│   └── marketStore.ts       # Live ticker, L2 book, trades, candles & tick dispatch
-└── components/
-    ├── Header.tsx           # Compact 48px bar: brand, coin picker, live stats, feed toggle, Try Your Brand
-    ├── CoinSelector.tsx     # Searchable perpetual market picker
-    ├── BrandDrawer.tsx      # Real-time white-label customizer + 1-click config copy
-    ├── DesktopWorkspace.tsx # Persisted Dockview 4-panel workspace
-    ├── MobileWorkspace.tsx  # Responsive <900px zero-overflow layout
-    ├── ChartPanel.tsx       # lightweight-charts candlesticks + volume + live Entry/Liq/TP/SL lines
-    ├── OrderBookPanel.tsx   # L2 orderbook with depth bars + click-to-limit + live trade tape
-    ├── OrderTicketPanel.tsx # Paper execution ticket with live margin/liq/builder-fee preview
-    └── BottomDockPanel.tsx  # Ticking Positions, Open Orders, Trade History
-```
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE) and [public/THIRD_PARTY_NOTICES.txt](public/THIRD_PARTY_NOTICES.txt).

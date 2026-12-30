@@ -37,13 +37,16 @@ export function CoinSelector() {
     const pinnedSet = new Set<string>(brandConfig.defaultMarkets);
     const list = Object.values(markets);
 
-    // Ensure curated defaults appear even before REST finishes
-    for (const coin of brandConfig.defaultMarkets) {
-      if (!markets[coin]) {
+    // Only show placeholder defaults while the feed's universe has not arrived yet (P1-02)
+    if (list.length === 0) {
+      for (const coin of brandConfig.defaultMarkets) {
         list.push({
           coin,
           markPrice: 0,
           midPrice: 0,
+          lastPrice: 0,
+          bestBid: 0,
+          bestAsk: 0,
           prevDayPrice: 0,
           change24hPct: 0,
           fundingRate: 0,
@@ -147,6 +150,7 @@ export function CoinSelector() {
                 <button
                   key={m.coin}
                   type="button"
+                  data-testid={`coin-option-${m.coin}`}
                   onClick={() => {
                     setActiveCoin(m.coin);
                     setOpen(false);
@@ -164,7 +168,7 @@ export function CoinSelector() {
                     </span>
                   </span>
                   <span className="font-mono-num text-right" style={{ color: 'var(--text-primary)' }}>
-                    {m.markPrice > 0 ? formatPrice(m.markPrice) : '—'}
+                    {m.markPrice > 0 ? formatPrice(m.markPrice, m.szDecimals) : '—'}
                   </span>
                   <span
                     className="font-mono-num text-right"

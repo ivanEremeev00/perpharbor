@@ -13,8 +13,16 @@ export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
 
 export interface MarketTicker {
   coin: string;
+  /** Authoritative exchange mark price (drives liquidations & uPnL valuation) */
   markPrice: number;
+  /** Exchange mid price (allMids / midPx) */
   midPrice: number;
+  /** Latest traded price (display/chart reference only; never drives liquidations) */
+  lastPrice: number;
+  /** Best executable bid (if known) */
+  bestBid: number;
+  /** Best executable ask (if known) */
+  bestAsk: number;
   prevDayPrice: number;
   change24hPct: number;
   fundingRate: number; // hourly funding rate as decimal (e.g. 0.0000125 = 0.00125%)
@@ -38,6 +46,20 @@ export interface OrderBookSnapshot {
   spread: number;
   spreadPct: number;
   midPrice: number;
+  /** Timestamp of the authoritative full L2 snapshot */
+  timestamp: number;
+}
+
+export interface TopQuote {
+  coin: string;
+  bestBid: number;
+  bestBidSize: number;
+  bestAsk: number;
+  bestAskSize: number;
+  midPrice: number;
+  spread: number;
+  spreadPct: number;
+  /** Independently timestamped BBO quote update */
   timestamp: number;
 }
 
@@ -71,12 +93,18 @@ export type FeedConnectionStatus =
 
 export interface FeedCallbacks {
   onStatus: (status: FeedConnectionStatus, reason?: string) => void;
-  onMarkets: (markets: Record<string, MarketTicker>) => void;
+  onMarkets: (markets: Record<string, MarketTicker>, replace?: boolean) => void;
+  /** Authoritative exchange mark prices (independent of active coin tab) */
+  onMarkPrices: (marks: Record<string, number>) => void;
+  /** Exchange mid prices (allMids) */
   onMids: (mids: Record<string, number>) => void;
+  /** Independently timestamped best bid/ask top quote */
+  onTopQuote: (quote: TopQuote) => void;
+  /** Authoritative full L2 ladder snapshot */
   onOrderBook: (book: OrderBookSnapshot) => void;
-  onTrades: (trades: TradeTick[], replace?: boolean) => void;
-  onCandlesSnapshot: (candles: CandleBar[]) => void;
-  onCandleUpdate: (candle: CandleBar) => void;
+  onTrades: (coin: string, trades: TradeTick[], replace?: boolean) => void;
+  onCandlesSnapshot: (coin: string, timeframe: Timeframe, candles: CandleBar[]) => void;
+  onCandleUpdate: (coin: string, timeframe: Timeframe, candle: CandleBar) => void;
 }
 
 export interface MarketFeedAdapter {

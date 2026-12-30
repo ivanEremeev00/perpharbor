@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   calcFeeBreakdown,
   calcInitialMargin,
+  calcIsolatedLiquidationPrice,
   calcLiquidationPrice,
   calcMaintenanceMarginRate,
   calcNotional,
@@ -10,102 +11,159 @@ import {
   calcRoePct,
   calcUnrealizedPnl,
   clampLeverage,
+  DEFAULT_EXCHANGE_MAKER_FEE_BPS,
+  DEFAULT_EXCHANGE_TAKER_FEE_BPS,
   formatCompactUsd,
   formatPct,
   formatPrice,
   formatUsd,
+  getPricePrecision,
+  getPriceTickSize,
+  quantizePrice,
+  quantizeSize,
+  settleIsolatedClose,
+  solveMaxAffordableOrder,
+  validateBracketPrices,
 } from '../engine/perpMath';
 
-describe('perpMath', () => {
-  it('computes notional and initial margin accurately', () => {
-    expect(calcNotional(0.5, 100_000)).toBe(50_000);
-    expect(calcInitialMargin(50_000, 10)).toBe(5_000);
-    expect(calcInitialMargin(1_000, 20)).toBe(50);
-    expect(calcNotional(-1, 100)).toBe(0);
+describe('perpMath (P1-07, P1-08, P1-15, P2-01, P2-02, P2-05, P2-06)', () => {
+  it('matches Hyperliquid single-tier isolated liquidation formula (P1-07)', () => {
+    // Entry 100, 10x isolated on a 40x-max asset (l = 1 / 80 = 0.0125)
+    expect(calcMaintenanceMarginRate(40)).toBeCloseTo(0.0125, 8);
+    expect(calcLiquidationPrice('long', 100, 10, 40)).toBeCloseTo(91.13924, 5);
+    expect(calcLiquidationPrice('short', 100, 10, 40)).toBeCloseTo(108.64198, 5);
+
+    // 40x on 40x-max asset
+    expect(calcLiquidationPrice('long', 100, 40, 40)).toBeCloseTo(98.73418, 5);
+    expect(calcLiquidationPrice('short', 100, 40, 40)).toBeCloseTo(101.23457, 5);
+
+    // Synthetic 50x on 50x-max asset (l = 1 / 100 = 0.01)
+    expect(calcLiquidationPrice('long', 100, 50, 50)).toBeCloseTo(98.9899, 4);
+    expect(calcLiquidationPrice('short', 100, 50, 50)).toBeCloseTo(100.9901, 4);
+
+    // Direct actual isolated collateral check
+    const customCollateralLiq = calcIsolatedLiquidationPrice({
+      side: 'long',
+      entryPrice: 100,
+      sizeCoins: 10,
+      isolatedMargin: 200, // $20/coin collateral -> 5x effective on 40x-max
+      maxLeverage: 40,
+    });
+    expect(customCollateralLiq).toBeCloseTo(80 / 0.9875, 5);
   });
 
-  it('keeps maintenance margin strictly below initial margin for 1x..50x', () => {
-    for (const lev of [1, 2, 5, 10, 20, 25, 50]) {
-      const mmr = calcMaintenanceMarginRate(lev);
-      const imr = 1 / lev;
-      expect(mmr).toBeLessThan(imr);
-      expect(mmr).toBeGreaterThanOrEqual(0.005);
+  it('uses Hyperliquid Tier-0 fee defaults (4.5/1.5 bps) and caps builder fees at 10 bps (P2-01)', () => {
+    expect(DEFAULT_EXCHANGE_TAKER_FEE_BPS).toBe(4.5);
+    expect(DEFAULT_EXCHANGE_MAKER_FEE_BPS).toBe(1.5);
+
+    const fees = calcFeeBreakdown(10_000, DEFAULT_EXCHANGE_TAKER_FEE_BPS, 25);
+    expect(fees.exchangeFee).toBeCloseTo(4.5, 6);
+    expect(fees.builderBps).toBe(10);
+    expect(fees.builderFee).toBeCloseTo(10.0, 6);
+    expect(fees.totalFee).toBeCloseTo(14.5, 6);
+  });
+
+  it('validates TP/SL brackets strictly against side and entry (P1-08)', () => {
+    expect(validateBracketPrices('long', 100, 110, 95).valid).toBe(true);
+    expect(validateBracketPrices('long', 100, null, 101).valid).toBe(false);
+    expect(validateBracketPrices('long', 100, 99, null).valid).toBe(false);
+    expect(validateBracketPrices('short', 100, 90, 105).valid).toBe(true);
+    expect(validateBracketPrices('short', 100, 101, null).valid).toBe(false);
+    expect(validateBracketPrices('short', 100, null, 99).valid).toBe(false);
+  });
+
+  it('unifies isolated close settlement so losses never debit free cash (P1-15)', () => {
+    // $1,000 long @ 100 (10x -> $100 margin) gapped to 80 (-$200 PnL)
+    const settled = settleIsolatedClose({
+      side: 'long',
+      closedSizeCoins: 10,
+      entryPrice: 100,
+      exitPrice: 80,
+      marginReleased: 100,
+      exchangeFeeBps: 4.5,
+      builderFeeBps: 0,
+    });
+    expect(settled.realizedPnl).toBeCloseTo(-200, 6);
+    expect(settled.returnedToCash).toBe(0);
+  });
+
+  it('derives accurate precision and quantization for low-priced DOGE and high-priced BTC (P2-02)', () => {
+    // DOGE near 0.04669 and 0.15123 (szDecimals = 0)
+    expect(getPricePrecision(0.04669, 0)).toBe(6);
+    expect(getPriceTickSize(0.04669, 0)).toBeCloseTo(0.000001, 9);
+    expect(getPricePrecision(0.15123, 0)).toBe(5);
+    expect(getPriceTickSize(0.15123, 0)).toBeCloseTo(0.00001, 8);
+    expect(quantizePrice(0.1512349, 0)).toBeCloseTo(0.15123, 6);
+    expect(quantizeSize(123.789, 0)).toBe(123);
+
+    // BTC near 50,000 (szDecimals = 5 -> maxDecimals = 1)
+    expect(getPricePrecision(49750.5, 5)).toBe(1);
+    expect(quantizeSize(0.0502349, 5)).toBe(0.05023);
+  });
+
+  it('solves exact 100% affordable order at 40x/50x and allows low-cash risk reductions (P2-05)', () => {
+    for (const lev of [10, 40, 50]) {
+      const solved = solveMaxAffordableOrder({
+        availableEquity: 10_000,
+        leverage: lev,
+        executionPrice: 50_000,
+        exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+        builderFeeBps: 10,
+        szDecimals: 5,
+      });
+      const preview = calcOrderPreview({
+        side: 'long',
+        orderType: 'market',
+        sizeUsd: solved.notionalUsd,
+        leverage: lev,
+        maxLeverage: 50,
+        szDecimals: 5,
+        executionPrice: 50_000,
+        builderFeeBps: 10,
+        availableEquity: 10_000,
+      });
+      expect(solved.sizeCoins).toBeGreaterThan(0);
+      expect(preview.canAfford).toBe(true);
     }
-  });
 
-  it('computes monotonic liquidation prices for long and short', () => {
-    const entry = 100_000;
-    const long5x = calcLiquidationPrice('long', entry, 5);
-    const long20x = calcLiquidationPrice('long', entry, 20);
-    const long50x = calcLiquidationPrice('long', entry, 50);
-
-    expect(long5x).toBeLessThan(long20x);
-    expect(long20x).toBeLessThan(long50x);
-    expect(long50x).toBeLessThan(entry);
-
-    const short5x = calcLiquidationPrice('short', entry, 5);
-    const short20x = calcLiquidationPrice('short', entry, 20);
-    const short50x = calcLiquidationPrice('short', entry, 50);
-
-    expect(short5x).toBeGreaterThan(short20x);
-    expect(short20x).toBeGreaterThan(short50x);
-    expect(short50x).toBeGreaterThan(entry);
-  });
-
-  it('computes unrealized PnL, realized PnL, and ROE%', () => {
-    const longPnl = calcUnrealizedPnl('long', 0.1, 90_000, 95_000);
-    expect(longPnl).toBeCloseTo(500, 6);
-    expect(calcRoePct(longPnl, 900)).toBeCloseTo((500 / 900) * 100, 4);
-
-    const shortPnl = calcRealizedPnl('short', 2, 3_500, 3_200);
-    expect(shortPnl).toBeCloseTo(600, 6);
-
-    const shortLoss = calcUnrealizedPnl('short', 2, 3_500, 3_700);
-    expect(shortLoss).toBeCloseTo(-400, 6);
-  });
-
-  it('computes exchange + builder fee breakdown in bps', () => {
-    const fees = calcFeeBreakdown(10_000, 3.5, 3);
-    expect(fees.exchangeFee).toBeCloseTo(3.5, 6);
-    expect(fees.builderFee).toBeCloseTo(3.0, 6);
-    expect(fees.totalFee).toBeCloseTo(6.5, 6);
-    expect(fees.totalBps).toBeCloseTo(6.5, 6);
-  });
-
-  it('computes full order preview and affordability', () => {
-    const preview = calcOrderPreview({
-      side: 'long',
+    // Risk-reducing order with $0 available cash is still allowed!
+    const reducePreview = calcOrderPreview({
+      side: 'short',
       orderType: 'market',
-      sizeUsd: 10_000,
+      sizeUsd: 500,
       leverage: 10,
-      executionPrice: 100_000,
-      builderFeeBps: 3,
-      availableEquity: 10_000,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      availableEquity: 0,
+      existingPosition: {
+        side: 'long',
+        sizeCoins: 10,
+        entryPrice: 100,
+        margin: 100,
+        maxLeverage: 40,
+      },
     });
-    expect(preview.sizeCoins).toBeCloseTo(0.1, 6);
-    expect(preview.marginRequired).toBeCloseTo(1_000, 6);
-    expect(preview.fees.builderFee).toBeCloseTo(3.0, 6);
-    expect(preview.canAfford).toBe(true);
-
-    const tooLarge = calcOrderPreview({
-      side: 'long',
-      orderType: 'market',
-      sizeUsd: 200_000,
-      leverage: 10,
-      executionPrice: 100_000,
-      builderFeeBps: 3,
-      availableEquity: 10_000,
-    });
-    expect(tooLarge.canAfford).toBe(false);
+    expect(reducePreview.isReducingOnly).toBe(true);
+    expect(reducePreview.marginRequired).toBe(0);
+    expect(reducePreview.canAfford).toBe(true);
   });
 
-  it('clamps leverage and formats values cleanly', () => {
-    expect(clampLeverage(0)).toBe(1);
-    expect(clampLeverage(120, 50)).toBe(50);
-    expect(formatPrice(94280.5)).toBe('94,280.5');
+  it('guards all public math helpers against NaN, Infinity, and non-positive prices (P2-06)', () => {
+    expect(calcInitialMargin(100, Number.NaN)).toBe(0);
+    expect(calcInitialMargin(100, 0)).toBe(0);
+    expect(calcLiquidationPrice('long', 100, Number.NaN, 40)).toBe(0);
+    expect(calcLiquidationPrice('long', -50, 10, 40)).toBe(0);
+    expect(calcUnrealizedPnl('long', 1, 100, -1)).toBe(0);
+    expect(calcRealizedPnl('short', 1, 100, 0)).toBe(0);
+    expect(calcRoePct(Number.NaN, 100)).toBe(0);
+    expect(calcRoePct(50, -10)).toBe(0);
+    expect(calcNotional(Number.POSITIVE_INFINITY, 100)).toBe(0);
+    expect(clampLeverage(Number.NaN, 40)).toBe(1);
+    expect(formatPrice(49750.5, 5)).toBe('49,750.5');
     expect(formatCompactUsd(1_840_000_000)).toBe('$1.84B');
     expect(formatUsd(-125.5, true)).toBe('-$125.50');
-    expect(formatUsd(125.5, true)).toBe('+$125.50');
     expect(formatPct(4.25)).toBe('+4.25%');
   });
 });

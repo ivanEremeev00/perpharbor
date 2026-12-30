@@ -1,184 +1,284 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { STARTING_PAPER_EQUITY, usePaperStore } from '../engine/paperStore';
+import {
+  DEFAULT_EXCHANGE_MAKER_FEE_BPS,
+  DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+} from '../engine/perpMath';
+import {
+  PAPER_STORAGE_KEY,
+  STARTING_PAPER_EQUITY,
+  usePaperStore,
+} from '../engine/paperStore';
 
-describe('paperStore', () => {
+describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   beforeEach(() => {
-    usePaperStore.getState().resetAccount();
+    window.localStorage.clear();
+    usePaperStore.getState().setLiveExecutionPaused(false);
+    usePaperStore.getState().resetAccount('live');
+    usePaperStore.getState().resetAccount('demo');
+    usePaperStore.getState().setActiveFeed('live');
   });
 
-  it('opens, adds to, reduces, and closes a market position with exact equity accounting', () => {
+  it('isolates Live HL and Demo paper accounts so switching feeds never liquidates Live positions (P1-01)', () => {
     const store = usePaperStore.getState();
-
-    // Open $1,000 Long BTC @ $100,000 (10x -> $100 margin, 6.5 bps fee = $0.65)
-    const openRes = store.placeMarketOrder({
-      coin: 'BTC',
-      side: 'long',
-      sizeUsd: 1_000,
-      leverage: 10,
-      executionPrice: 100_000,
-      builderFeeBps: 3,
-    });
-    expect(openRes.ok).toBe(true);
-
-    let s = usePaperStore.getState();
-    expect(s.positions.BTC?.side).toBe('long');
-    expect(s.positions.BTC?.sizeCoins).toBeCloseTo(0.01, 8);
-    expect(s.cashBalance).toBeCloseTo(STARTING_PAPER_EQUITY - 100 - 0.65, 4);
-
-    // Add $1,000 Long BTC @ $102,000
-    const addRes = s.placeMarketOrder({
-      coin: 'BTC',
-      side: 'long',
-      sizeUsd: 1_000,
-      leverage: 10,
-      executionPrice: 102_000,
-      builderFeeBps: 3,
-    });
-    expect(addRes.ok).toBe(true);
-
-    s = usePaperStore.getState();
-    expect(s.positions.BTC?.margin).toBeCloseTo(200, 4);
-    expect(s.positions.BTC?.entryPrice).toBeGreaterThan(100_000);
-    expect(s.positions.BTC?.entryPrice).toBeLessThan(102_000);
-
-    // Partially reduce via opposite side market order ($500 Short @ $105,000)
-    const reduceRes = s.placeMarketOrder({
+    const res = store.placeMarketOrder({
       coin: 'BTC',
       side: 'short',
-      sizeUsd: 500,
-      leverage: 10,
-      executionPrice: 105_000,
-      builderFeeBps: 3,
-    });
-    expect(reduceRes.ok).toBe(true);
-
-    s = usePaperStore.getState();
-    expect(s.positions.BTC?.side).toBe('long');
-    expect(s.tradeHistory[0]?.action).toBe('reduce');
-    expect(s.tradeHistory[0]?.realizedPnl).toBeGreaterThan(0);
-
-    // Close remainder @ $105,000
-    const closeRes = s.closePosition('BTC', 105_000, 3);
-    expect(closeRes.ok).toBe(true);
-
-    s = usePaperStore.getState();
-    expect(s.positions.BTC).toBeUndefined();
-    expect(s.cashBalance).toBeGreaterThan(STARTING_PAPER_EQUITY);
-    expect(s.tradeHistory[0]?.action).toBe('close');
-  });
-
-  it('reverses an existing position cleanly', () => {
-    const store = usePaperStore.getState();
-    store.placeMarketOrder({
-      coin: 'ETH',
-      side: 'long',
       sizeUsd: 2_000,
-      leverage: 5,
-      executionPrice: 3_000,
-      builderFeeBps: 3,
-    });
-
-    const revRes = usePaperStore.getState().reversePosition('ETH', 3_150, 3);
-    expect(revRes.ok).toBe(true);
-
-    const s = usePaperStore.getState();
-    expect(s.positions.ETH?.side).toBe('short');
-    expect(s.positions.ETH?.entryPrice).toBe(3_150);
-    expect(s.tradeHistory[0]?.action).toBe('reverse');
-  });
-
-  it('fills resting limit orders when mark price crosses limit level', () => {
-    const store = usePaperStore.getState();
-    const res = store.placeLimitOrder({
-      coin: 'SOL',
-      side: 'long',
-      limitPrice: 190,
-      sizeUsd: 1_900,
       leverage: 10,
-      builderFeeBps: 3,
-      tpPrice: 210,
-      slPrice: 180,
+      maxLeverage: 40,
+      szDecimals: 5,
+      executionPrice: 49_791,
+      builderFeeBps: 0,
+      feed: 'live',
     });
     expect(res.ok).toBe(true);
-    expect(usePaperStore.getState().openOrders).toHaveLength(1);
-    expect(usePaperStore.getState().cashBalance).toBeLessThan(STARTING_PAPER_EQUITY);
 
-    // Tick above limit should NOT fill
-    usePaperStore.getState().processPriceTick('SOL', 195, 3);
-    expect(usePaperStore.getState().openOrders).toHaveLength(1);
-    expect(usePaperStore.getState().positions.SOL).toBeUndefined();
+    // Switch active view to Demo and run a 94,280.5 Demo mark tick
+    usePaperStore.getState().setActiveFeed('demo');
+    usePaperStore.getState().processMarkTick('demo', 'BTC', 94_280.5, 0);
 
-    // Tick at/below limit fills Long limit order at $190 with TP/SL attached
-    usePaperStore.getState().processPriceTick('SOL', 189.5, 3);
-    const s = usePaperStore.getState();
-    expect(s.openOrders).toHaveLength(0);
-    expect(s.positions.SOL?.entryPrice).toBe(190);
-    expect(s.positions.SOL?.tpPrice).toBe(210);
-    expect(s.positions.SOL?.slPrice).toBe(180);
-  });
+    // Demo account is clean at $10k; Live BTC short @ 49,791 is completely untouched!
+    expect(usePaperStore.getState().cashBalance).toBe(STARTING_PAPER_EQUITY);
+    expect(usePaperStore.getState().positions.BTC).toBeUndefined();
+    expect(usePaperStore.getState().accounts.live.positions.BTC?.side).toBe('short');
+    expect(usePaperStore.getState().accounts.live.positions.BTC?.entryPrice).toBe(49_791);
+    expect(usePaperStore.getState().accounts.live.tradeHistory).toHaveLength(1);
 
-  it('triggers TP and SL automatically on price ticks', () => {
-    // Test TP trigger on Long
-    usePaperStore.getState().placeMarketOrder({
+    // Pausing live execution blocks live ticks and orders during outage
+    usePaperStore.getState().setActiveFeed('live');
+    usePaperStore.getState().setLiveExecutionPaused(true);
+    usePaperStore.getState().processMarkTick('live', 'BTC', 95_000, 0);
+    expect(usePaperStore.getState().positions.BTC).toBeDefined();
+    const blocked = usePaperStore.getState().placeMarketOrder({
       coin: 'BTC',
       side: 'long',
-      sizeUsd: 1_000,
-      leverage: 10,
-      executionPrice: 100_000,
-      builderFeeBps: 3,
-      tpPrice: 104_000,
-      slPrice: 97_000,
+      sizeUsd: 100,
+      leverage: 5,
+      executionPrice: 50_000,
+      builderFeeBps: 0,
     });
-    usePaperStore.getState().processPriceTick('BTC', 104_500, 3);
-    let s = usePaperStore.getState();
-    expect(s.positions.BTC).toBeUndefined();
-    expect(s.tradeHistory[0]?.action).toBe('tp');
-    expect(s.tradeHistory[0]?.realizedPnl).toBeCloseTo(40, 2);
-
-    // Test SL trigger on Short
-    usePaperStore.getState().placeMarketOrder({
-      coin: 'ETH',
-      side: 'short',
-      sizeUsd: 1_000,
-      leverage: 10,
-      executionPrice: 3_000,
-      builderFeeBps: 3,
-      tpPrice: 2_800,
-      slPrice: 3_150,
-    });
-    usePaperStore.getState().processPriceTick('ETH', 3_160, 3);
-    s = usePaperStore.getState();
-    expect(s.positions.ETH).toBeUndefined();
-    expect(s.tradeHistory[0]?.action).toBe('sl');
-    expect(s.tradeHistory[0]?.realizedPnl).toBeCloseTo(-50, 2);
+    expect(blocked.ok).toBe(false);
   });
 
-  it('refunds reserved collateral on cancel and resets account cleanly to $10,000', () => {
-    usePaperStore.getState().placeLimitOrder({
-      coin: 'HYPE',
-      side: 'short',
-      limitPrice: 30,
-      sizeUsd: 1_500,
-      leverage: 5,
-      builderFeeBps: 3,
+  it('rejects wrong-side SL/TP brackets and fills gap-through SL at observed price (P1-08)', () => {
+    // Wrong-side stop on Long (SL 101 > entry 100) must be rejected
+    const badSl = usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'long',
+      sizeUsd: 1_000,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      slPrice: 101,
     });
-    const orderId = usePaperStore.getState().openOrders[0]!.id;
-    usePaperStore.getState().cancelOrder(orderId);
-    expect(usePaperStore.getState().cashBalance).toBeCloseTo(STARTING_PAPER_EQUITY, 4);
+    expect(badSl.ok).toBe(false);
+    expect(usePaperStore.getState().positions.SOL).toBeUndefined();
 
-    usePaperStore.getState().placeMarketOrder({
-      coin: 'HYPE',
+    // Valid 5x Long @ 100 (liq ~82.05) with SL 95; market gaps through to 90 -> fills at 90 (real gap loss, not invented 95!)
+    const good = usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
       side: 'long',
       sizeUsd: 1_000,
       leverage: 5,
-      executionPrice: 25,
-      builderFeeBps: 3,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      tpPrice: 115,
+      slPrice: 95,
     });
-    usePaperStore.getState().resetAccount();
+    expect(good.ok).toBe(true);
+
+    usePaperStore.getState().processMarkTick('live', 'SOL', 90, 0, { bestBid: 90, bestAsk: 90.1 });
     const s = usePaperStore.getState();
-    expect(s.cashBalance).toBe(STARTING_PAPER_EQUITY);
+    expect(s.positions.SOL).toBeUndefined();
+    expect(s.tradeHistory[0]?.action).toBe('sl');
+    expect(s.tradeHistory[0]?.price).toBe(90);
+    expect(s.tradeHistory[0]?.realizedPnl).toBeCloseTo(-100, 4);
+  });
+
+  it('preflights Reverse atomically and preserves the original position when post-close equity is insufficient (P1-09)', () => {
+    // Near-full 40x position: uses almost all $10k margin; closing + opening fees make full-size reverse unaffordable
+    const maxNotional = 390_000;
+    const open = usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: maxNotional,
+      leverage: 40,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 50_000,
+      builderFeeBps: 0,
+    });
+    expect(open.ok).toBe(true);
+    const beforePos = usePaperStore.getState().positions.BTC!;
+    const beforeCash = usePaperStore.getState().cashBalance;
+
+    // Slight adverse move leaves post-close equity insufficient to open full opposite 40x leg
+    const rev = usePaperStore.getState().reversePosition('BTC', 49_900, 49_900, 0);
+    expect(rev.ok).toBe(false);
+    expect(rev.error).toContain('position kept unchanged');
+    expect(usePaperStore.getState().positions.BTC).toEqual(beforePos);
+    expect(usePaperStore.getState().cashBalance).toBe(beforeCash);
+  });
+
+  it('recovers cleanly from malformed JSON and damaged nested paper records in localStorage (P1-10)', () => {
+    window.localStorage.setItem(PAPER_STORAGE_KEY, '{bad json');
+    usePaperStore.getState().reloadFromStorage();
+    expect(usePaperStore.getState().storageRecovered).toBe(true);
+    expect(usePaperStore.getState().cashBalance).toBe(STARTING_PAPER_EQUITY);
+
+    // Valid JSON with null nested position and invalid array entry
+    window.localStorage.setItem(
+      PAPER_STORAGE_KEY,
+      JSON.stringify({
+        version: 2,
+        accounts: {
+          live: {
+            cashBalance: 9500,
+            positions: { BTC: null, ETH: { coin: 'ETH', side: 'long', sizeCoins: 'bad' } },
+            openOrders: [null, { id: 'bad' }],
+            tradeHistory: [{ broken: true }],
+            orderSeq: 2,
+          },
+          demo: { cashBalance: 10000, positions: {}, openOrders: [], tradeHistory: [], orderSeq: 0 },
+        },
+      }),
+    );
+    usePaperStore.getState().reloadFromStorage();
+    const s = usePaperStore.getState();
+    expect(s.storageRecovered).toBe(true);
+    expect(s.cashBalance).toBe(9500);
     expect(Object.keys(s.positions)).toHaveLength(0);
     expect(s.openOrders).toHaveLength(0);
     expect(s.tradeHistory).toHaveLength(0);
+  });
+
+  it('executes marketable limits immediately at executable quote with taker fees (never invented limit maker fills) (P1-14)', () => {
+    // Market ask is 100; user places buy limit at 120 for $1,000 (10x) -> must fill at 100 (taker), NOT 120 (maker)!
+    const res = usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 120,
+      sizeUsd: 1_200, // 10 coins at limit 120
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 0,
+      executableBid: 99.9,
+      executableAsk: 100,
+      oppositeBookLevels: [{ price: 100, size: 100 }],
+    });
+    expect(res.ok).toBe(true);
+
+    const s = usePaperStore.getState();
+    expect(s.openOrders).toHaveLength(0);
+    expect(s.positions.SOL?.entryPrice).toBe(100);
+    expect(s.tradeHistory[0]?.orderType).toBe('market'); // Crossed spread -> taker
+    const expectedFee = (10 * 100 * DEFAULT_EXCHANGE_TAKER_FEE_BPS) / 10_000;
+    expect(s.tradeHistory[0]?.feeUsd).toBeCloseTo(expectedFee, 6);
+
+    // Next mark tick at 100 must NOT liquidate the position!
+    usePaperStore.getState().processMarkTick('live', 'SOL', 100, 0);
+    expect(usePaperStore.getState().positions.SOL).toBeDefined();
+  });
+
+  it('produces identical isolated settlement across Close and equal-size opposing market order after a gap (P1-15)', () => {
+    // Scenario A: Direct closePosition at 80
+    usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'long',
+      sizeUsd: 1_000,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+    });
+    usePaperStore.getState().closePosition('SOL', 80, 0);
+    const cashAfterDirectClose = usePaperStore.getState().cashBalance;
+
+    // Scenario B: Equal-size opposite Short market order at 80 (10 coins * $80 = $800)
+    usePaperStore.getState().resetAccount('live');
+    usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'long',
+      sizeUsd: 1_000,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+    });
+    usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'short',
+      sizeUsd: 800, // exact 10 coins @ 80
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 80,
+      builderFeeBps: 0,
+    });
+    const cashAfterOpposingOrder = usePaperStore.getState().cashBalance;
+
+    expect(usePaperStore.getState().positions.SOL).toBeUndefined();
+    expect(cashAfterOpposingOrder).toBeCloseTo(cashAfterDirectClose, 6);
+    // Free cash outside the $100 isolated margin + open fee ($0.45) was NEVER debited!
+    expect(cashAfterDirectClose).toBeCloseTo(STARTING_PAPER_EQUITY - 100 - 0.45, 4);
+  });
+
+  it('snapshots disclosed fee terms and applies FIFO price-time priority against finite liquidity (P2-08)', () => {
+    // Place two resting Long limit orders at $95 with 3 bps builder fee (order 1 first, order 2 second)
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 95,
+      sizeUsd: 950, // 10 SOL
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 3,
+      executableBid: 99,
+      executableAsk: 100,
+    });
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 95,
+      sizeUsd: 950, // 10 SOL
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 3,
+      executableBid: 99,
+      executableAsk: 100,
+    });
+
+    const firstId = usePaperStore.getState().openOrders[0]!.id;
+    const secondId = usePaperStore.getState().openOrders[1]!.id;
+
+    // Quote crosses at 95 with only 10 SOL available liquidity -> first order fills completely, second stays resting!
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 94.9, 95, 20, 10);
+
+    const s = usePaperStore.getState();
+    expect(s.openOrders).toHaveLength(1);
+    expect(s.openOrders[0]?.id).toBe(secondId);
+    expect(s.openOrders[0]?.id).not.toBe(firstId);
+
+    // Charged fee strictly matches snapshotted 1.5 maker + 3 builder = 4.5 bps (NOT a later changed slider value)
+    const expectedFee = (950 * (DEFAULT_EXCHANGE_MAKER_FEE_BPS + 3)) / 10_000;
+    expect(s.tradeHistory[0]?.feeUsd).toBeCloseTo(expectedFee, 6);
+  });
+
+  it('carries symbol-scoped click-to-limit selection and consumes it once (P2-03)', () => {
+    usePaperStore.getState().setSelectedLimitPrice('ETH', 3410.5);
+    const sel = usePaperStore.getState().pendingLimitSelection;
+    expect(sel?.coin).toBe('ETH');
+    expect(sel?.price).toBe(3410.5);
+    usePaperStore.getState().consumeLimitSelection(sel!.nonce);
+    expect(usePaperStore.getState().pendingLimitSelection).toBeNull();
   });
 });

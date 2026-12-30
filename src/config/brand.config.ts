@@ -1,5 +1,8 @@
 export type ThemeId = 'obsidian' | 'emerald' | 'editorial' | 'cobalt';
 
+/** Published Hyperliquid perpetual builder fee cap (10 bps = 0.10%) */
+export const MAX_BUILDER_FEE_BPS = 10;
+
 export interface BrandConfig {
   /** Displayed in header, page title, and brand drawer */
   brandName: string;
@@ -11,9 +14,16 @@ export interface BrandConfig {
   defaultTheme: ThemeId;
   /** Primary brand accent hex color */
   accentColor: string;
-  /** Optional Hyperliquid Builder Code recipient address (0x...) */
+  /**
+   * Optional Hyperliquid Builder Code recipient address (0x...).
+   * Neutral empty string by default in the open-source starter; hosted demos can
+   * inject VITE_BUILDER_ADDRESS via environment variables.
+   */
   builderAddress: string;
-  /** Builder fee in basis points (e.g. 3 = 0.03%) */
+  /**
+   * Builder fee in basis points (0..10 bps = 0.00%..0.10%).
+   * Neutral 0 by default in the starter; hosted demos can inject VITE_BUILDER_FEE_BPS.
+   */
   builderFeeBps: number;
   /** Default curated perpetual markets shown in the coin selector */
   defaultMarkets: readonly string[];
@@ -25,14 +35,35 @@ export interface BrandConfig {
   githubUrl: string;
 }
 
+function readEnvBuilderAddress(): string {
+  const raw = (import.meta.env?.VITE_BUILDER_ADDRESS as string | undefined)?.trim() ?? '';
+  return /^0x[0-9a-fA-F]{40}$/.test(raw) ? raw : '';
+}
+
+function readEnvBuilderFeeBps(hasAddress: boolean): number {
+  const raw = import.meta.env?.VITE_BUILDER_FEE_BPS as string | undefined;
+  if (!raw || !hasAddress) return 0;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return clampBuilderFeeBps(parsed);
+}
+
+export function clampBuilderFeeBps(bps: number): number {
+  if (!Number.isFinite(bps) || bps <= 0) return 0;
+  return Math.min(Math.round(bps * 10) / 10, MAX_BUILDER_FEE_BPS);
+}
+
+const envBuilderAddress = readEnvBuilderAddress();
+const envBuilderFeeBps = readEnvBuilderFeeBps(Boolean(envBuilderAddress));
+
 export const brandConfig: BrandConfig = {
   brandName: 'PerpHarbor',
   tagline: 'White-Label Hyperliquid & Perp DEX Terminal',
   logoAccent: 'PH',
   defaultTheme: 'obsidian',
   accentColor: '#f59e0b',
-  builderAddress: '0xA166AB3eA874981B6758D110F7640aDa73974824',
-  builderFeeBps: 3,
+  builderAddress: envBuilderAddress,
+  builderFeeBps: envBuilderFeeBps,
   defaultMarkets: ['BTC', 'ETH', 'SOL', 'HYPE', 'ARB', 'SUI', 'DOGE', 'XRP'],
   ctaLabel: 'White-Label',
   ctaUrl: 'https://tgharbor.fyi/services/hyperliquid-trading-bots/',
@@ -44,46 +75,69 @@ export interface BrandOverrideValues {
   themeId: ThemeId;
   accentColor: string;
   builderFeeBps: number;
+  builderAddress?: string;
 }
 
-function computeMonogram(brandName: string): string {
-  const trimmed = brandName.trim();
-  if (!trimmed || trimmed === brandConfig.brandName) {
+export function sanitizeSingleLineText(value: string, fallback: string): string {
+  const cleaned = value.replace(/[\r\n\t]+/g, ' ').trim();
+  return cleaned || fallback;
+}
+
+export function computeMonogram(brandName: string): string {
+  const trimmed = sanitizeSingleLineText(brandName, brandConfig.brandName);
+  if (trimmed === brandConfig.brandName) {
     return brandConfig.logoAccent;
   }
-  const words = trimmed.split(/\s+/).filter(Boolean);
+
+  // Extract clean Unicode letter/digit tokens so punctuation like D'arc never breaks formatting
+  const words = trimmed
+    .split(/[\s\-_/]+/)
+    .map((w) => w.replace(/[^\p{L}\p{N}]/gu, ''))
+    .filter(Boolean);
+
   if (words.length >= 2) {
-    return words
-      .slice(0, 2)
-      .map((w) => w[0]?.toUpperCase() ?? '')
-      .join('');
+    const first = Array.from(words[0] ?? '')[0] ?? '';
+    const second = Array.from(words[1] ?? '')[0] ?? '';
+    return `${first}${second}`.toUpperCase();
   }
-  const camelCaps = trimmed.match(/[A-Z]/g);
+
+  const single = words[0] ?? trimmed.replace(/[^\p{L}\p{N}]/gu, '');
+  const camelCaps = single.match(/[A-Z]/g);
   if (camelCaps && camelCaps.length >= 2) {
     return camelCaps.slice(0, 2).join('');
   }
-  return trimmed.slice(0, 2).toUpperCase();
+
+  const chars = Array.from(single);
+  if (chars.length >= 2) {
+    return `${chars[0]}${chars[1]}`.toUpperCase();
+  }
+  if (chars.length === 1) {
+    return chars[0]!.toUpperCase();
+  }
+  return brandConfig.logoAccent;
 }
 
 export function generateBrandConfigSnippet(overrides: BrandOverrideValues): string {
-  const safeName = overrides.brandName.trim() || brandConfig.brandName;
+  const safeName = sanitizeSingleLineText(overrides.brandName, brandConfig.brandName);
   const monogram = computeMonogram(safeName);
+  const safeFeeBps = clampBuilderFeeBps(overrides.builderFeeBps);
+  const safeAddress = (overrides.builderAddress ?? brandConfig.builderAddress).trim();
 
-  const safeEscapedName = safeName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-
-  return `// src/config/brand.config.ts
-export const brandConfig: BrandConfig = {
-  brandName: '${safeEscapedName}',
-  tagline: '${brandConfig.tagline}',
-  logoAccent: '${monogram}',
-  defaultTheme: '${overrides.themeId}',
-  accentColor: '${overrides.accentColor}',
-  builderAddress: '${brandConfig.builderAddress}',
-  builderFeeBps: ${Number(overrides.builderFeeBps.toFixed(2))},
-  defaultMarkets: [${brandConfig.defaultMarkets.map((m) => `'${m}'`).join(', ')}],
-  ctaLabel: '${brandConfig.ctaLabel}',
-  ctaUrl: '${brandConfig.ctaUrl}',
-  githubUrl: '${brandConfig.githubUrl}',
-};
-`;
+  return [
+    '// src/config/brand.config.ts',
+    'export const brandConfig: BrandConfig = {',
+    `  brandName: ${JSON.stringify(safeName)},`,
+    `  tagline: ${JSON.stringify(brandConfig.tagline)},`,
+    `  logoAccent: ${JSON.stringify(monogram)},`,
+    `  defaultTheme: ${JSON.stringify(overrides.themeId)},`,
+    `  accentColor: ${JSON.stringify(overrides.accentColor)},`,
+    `  builderAddress: ${JSON.stringify(safeAddress)},`,
+    `  builderFeeBps: ${safeFeeBps},`,
+    `  defaultMarkets: [${brandConfig.defaultMarkets.map((m) => JSON.stringify(m)).join(', ')}],`,
+    `  ctaLabel: ${JSON.stringify(brandConfig.ctaLabel)},`,
+    `  ctaUrl: ${JSON.stringify(brandConfig.ctaUrl)},`,
+    `  githubUrl: ${JSON.stringify(brandConfig.githubUrl)},`,
+    '};',
+    '',
+  ].join('\n');
 }

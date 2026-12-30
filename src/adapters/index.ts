@@ -8,23 +8,28 @@ export * from './simulated';
 
 export interface FeedControllerOptions {
   liveOptions?: Omit<HyperliquidAdapterOptions, 'onFatalFallback'>;
+  onFallbackActivated?: (reason: string) => void;
 }
 
 export class MarketFeedController {
   private activeAdapter: MarketFeedAdapter | null = null;
   private mode: FeedMode = 'live';
+  private effectiveFeed: FeedMode = 'live';
   private coin = 'BTC';
   private timeframe: Timeframe = '15m';
   private callbacks: FeedCallbacks | null = null;
   private readonly liveOptions?: Omit<HyperliquidAdapterOptions, 'onFatalFallback'>;
+  private readonly onFallbackActivated?: (reason: string) => void;
 
   constructor(options?: FeedControllerOptions) {
     this.liveOptions = options?.liveOptions;
+    this.onFallbackActivated = options?.onFallbackActivated;
   }
 
   start(mode: FeedMode, coin: string, timeframe: Timeframe, callbacks: FeedCallbacks): void {
     this.stop();
     this.mode = mode;
+    this.effectiveFeed = mode;
     this.coin = coin;
     this.timeframe = timeframe;
     this.callbacks = callbacks;
@@ -39,9 +44,11 @@ export class MarketFeedController {
       ...this.liveOptions,
       onFatalFallback: (reason) => {
         if (!this.callbacks) return;
-        this.activeAdapter = new SimulatedFeedAdapter({ fallback: true });
-        this.activeAdapter.connect(this.coin, this.timeframe, this.callbacks);
-        this.callbacks.onStatus('fallback_demo', reason);
+        this.effectiveFeed = 'demo';
+        this.onFallbackActivated?.(reason);
+        const sim = new SimulatedFeedAdapter({ fallback: true, reason });
+        this.activeAdapter = sim;
+        sim.connect(this.coin, this.timeframe, this.callbacks);
       },
     });
     this.activeAdapter.connect(coin, timeframe, callbacks);
@@ -60,6 +67,10 @@ export class MarketFeedController {
 
   getMode(): FeedMode {
     return this.mode;
+  }
+
+  getEffectiveFeed(): FeedMode {
+    return this.effectiveFeed;
   }
 
   stop(): void {

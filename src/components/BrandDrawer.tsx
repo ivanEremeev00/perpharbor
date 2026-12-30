@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Check, Copy, RotateCcw, Sparkles, X } from 'lucide-react';
-import { brandConfig, generateBrandConfigSnippet } from '../config/brand.config';
+import {
+  brandConfig,
+  generateBrandConfigSnippet,
+  MAX_BUILDER_FEE_BPS,
+} from '../config/brand.config';
 import { THEME_LIST } from '../config/themes';
 import { useBrandStore } from '../store/brandStore';
 
@@ -27,6 +31,7 @@ export function BrandDrawer() {
     themeId,
     accentColor,
     builderFeeBps,
+    builderAddress: brandConfig.builderAddress,
   });
 
   const handleCopy = async () => {
@@ -35,7 +40,6 @@ export function BrandDrawer() {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // fallback copy for restricted contexts
       const textarea = document.createElement('textarea');
       textarea.value = snippet;
       document.body.appendChild(textarea);
@@ -105,7 +109,7 @@ export function BrandDrawer() {
               id="brand-name-input"
               data-testid="brand-name-input"
               type="text"
-              maxLength={32}
+              maxLength={48}
               value={brandName}
               onChange={(e) => setBrandName(e.target.value)}
               placeholder={brandConfig.brandName}
@@ -218,7 +222,7 @@ export function BrandDrawer() {
             </div>
           </div>
 
-          {/* Builder Fee BPS */}
+          {/* Builder Fee BPS (Hyperliquid 0..10 bps perp cap) */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <label
@@ -226,7 +230,7 @@ export function BrandDrawer() {
                 className="text-[11px] font-semibold uppercase tracking-wider"
                 style={{ color: 'var(--text-secondary)' }}
               >
-                Hyperliquid Builder Fee
+                Simulated Builder Fee (0–{MAX_BUILDER_FEE_BPS} bps)
               </label>
               <span className="font-mono-num text-xs font-semibold" style={{ color: 'var(--accent)' }}>
                 {builderFeeBps.toFixed(1)} bps ({(builderFeeBps / 100).toFixed(3)}%)
@@ -237,14 +241,17 @@ export function BrandDrawer() {
               data-testid="builder-fee-slider"
               type="range"
               min={0}
-              max={15}
+              max={MAX_BUILDER_FEE_BPS}
               step={0.5}
               value={builderFeeBps}
               onChange={(e) => setBuilderFeeBps(parseFloat(e.target.value))}
               className="ph-slider w-full"
             />
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Updates live fee routing in the Order Ticket preview and paper fills.
+              Hyperliquid caps perp builder fees at {MAX_BUILDER_FEE_BPS} bps (0.10%).{' '}
+              {brandConfig.builderAddress
+                ? `Configured recipient: ${brandConfig.builderAddress.slice(0, 8)}…${brandConfig.builderAddress.slice(-6)}.`
+                : 'No recipient address configured by default (paper preview only).'}
             </p>
           </div>
 
@@ -272,6 +279,7 @@ export function BrandDrawer() {
               </button>
             </div>
             <pre
+              data-testid="brand-config-snippet"
               className="font-mono-num max-h-48 overflow-auto rounded p-2.5 text-[11px] leading-relaxed"
               style={{
                 backgroundColor: 'var(--bg-input)',
@@ -286,7 +294,7 @@ export function BrandDrawer() {
 
         {/* Footer */}
         <div
-          className="flex items-center justify-between px-4 py-3"
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
           style={{ borderTop: '1px solid var(--border-subtle)' }}
         >
           <button
@@ -300,17 +308,28 @@ export function BrandDrawer() {
             }}
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>Reset Defaults</span>
+            <span>Reset</span>
           </button>
-          <a
-            href={brandConfig.ctaUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-xs font-semibold hover:underline"
-            style={{ color: 'var(--accent)' }}
-          >
-            Need turnkey deploy? &rarr;
-          </a>
+          <div className="flex items-center gap-3 text-xs">
+            <a
+              href="/THIRD_PARTY_NOTICES.txt"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:underline"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              Notices
+            </a>
+            <a
+              href={brandConfig.ctaUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold hover:underline"
+              style={{ color: 'var(--accent)' }}
+            >
+              Turnkey deploy &rarr;
+            </a>
+          </div>
         </div>
       </aside>
     </div>

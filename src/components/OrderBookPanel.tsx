@@ -13,24 +13,30 @@ function formatTradeTime(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-export function OrderBookPanel() {
+interface OrderBookPanelProps {
+  onPricePicked?: () => void;
+}
+
+export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
   const [tab, setTab] = useState<BookTab>('book');
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const orderBook = useMarketStore((s) => s.orderBook);
+  const topQuote = useMarketStore((s) => s.topQuote);
   const trades = useMarketStore((s) => s.trades);
-  const markPrice = useMarketStore((s) => s.markets[s.activeCoin]?.markPrice ?? s.orderBook?.midPrice ?? 0);
+  const market = useMarketStore((s) => s.markets[s.activeCoin]);
+  const szDecimals = market?.szDecimals;
   const setSelectedLimitPrice = usePaperStore((s) => s.setSelectedLimitPrice);
 
+  // Authoritative full L2 ladder (never pruned by BBO updates) (P1-03)
   const visibleAsks = useMemo(() => {
-    if (!orderBook) return [];
-    // Show closest 14 asks, ordered highest on top -> best ask closest to spread
+    if (!orderBook || orderBook.coin !== activeCoin) return [];
     return orderBook.asks.slice(0, 14).reverse();
-  }, [orderBook]);
+  }, [orderBook, activeCoin]);
 
   const visibleBids = useMemo(() => {
-    if (!orderBook) return [];
+    if (!orderBook || orderBook.coin !== activeCoin) return [];
     return orderBook.bids.slice(0, 14);
-  }, [orderBook]);
+  }, [orderBook, activeCoin]);
 
   const maxAskTotal = useMemo(
     () => Math.max(...visibleAsks.map((a) => a.total), 1e-9),
@@ -40,6 +46,22 @@ export function OrderBookPanel() {
     () => Math.max(...visibleBids.map((b) => b.total), 1e-9),
     [visibleBids],
   );
+
+  // Independently timestamped BBO quote strip (falls back to L2 snapshot quote) (P1-03)
+  const quoteMid =
+    (topQuote && topQuote.coin === activeCoin ? topQuote.midPrice : 0) ||
+    orderBook?.midPrice ||
+    market?.markPrice ||
+    0;
+  const quoteSpread =
+    topQuote && topQuote.coin === activeCoin ? topQuote.spread : (orderBook?.spread ?? 0);
+  const quoteSpreadPct =
+    topQuote && topQuote.coin === activeCoin ? topQuote.spreadPct : (orderBook?.spreadPct ?? 0);
+
+  const handlePickLevel = (price: number) => {
+    setSelectedLimitPrice(activeCoin, price);
+    onPricePicked?.();
+  };
 
   return (
     <div
@@ -93,21 +115,22 @@ export function OrderBookPanel() {
             <span className="text-right">Total</span>
           </div>
 
-          {!orderBook ? (
+          {!orderBook || orderBook.coin !== activeCoin ? (
             <div className="flex flex-1 items-center justify-center text-xs" style={{ color: 'var(--text-muted)' }}>
               Loading L2 book...
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
               {/* Asks (anchored tightly above spread) */}
-              <div className="flex flex-1 flex-col justify-end">
+              <div data-testid="orderbook-asks" className="flex flex-1 flex-col justify-end">
                 {visibleAsks.map((level) => {
                   const depthPct = Math.min(100, (level.total / maxAskTotal) * 100);
                   return (
                     <button
                       key={`ask-${level.price}`}
                       type="button"
-                      onClick={() => setSelectedLimitPrice(level.price)}
+                      data-testid="orderbook-ask-row"
+                      onClick={() => handlePickLevel(level.price)}
                       title="Click to populate Limit price"
                       className="relative grid grid-cols-3 items-center px-2.5 py-[3px] font-mono-num text-[11px] transition-opacity hover:opacity-90"
                     >
@@ -119,21 +142,22 @@ export function OrderBookPanel() {
                         }}
                       />
                       <span className="relative text-left font-medium" style={{ color: 'var(--short)' }}>
-                        {formatPrice(level.price)}
+                        {formatPrice(level.price, szDecimals)}
                       </span>
                       <span className="relative text-right" style={{ color: 'var(--text-primary)' }}>
-                        {formatSize(level.size, level.price)}
+                        {formatSize(level.size, level.price, szDecimals)}
                       </span>
                       <span className="relative text-right" style={{ color: 'var(--text-secondary)' }}>
-                        {formatSize(level.total, level.price)}
+                        {formatSize(level.total, level.price, szDecimals)}
                       </span>
                     </button>
                   );
                 })}
               </div>
 
-              {/* Mid & Spread */}
+              {/* Independently timestamped BBO Quote & Spread */}
               <div
+                data-testid="orderbook-spread-strip"
                 className="my-1 flex items-center justify-between px-2.5 py-1.5 font-mono-num"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
@@ -142,22 +166,23 @@ export function OrderBookPanel() {
                 }}
               >
                 <span className="text-xs font-bold" style={{ color: 'var(--text-primary)' }}>
-                  {formatPrice(orderBook.midPrice || markPrice)}
+                  {formatPrice(quoteMid, szDecimals)}
                 </span>
                 <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                  Spread {formatPrice(orderBook.spread)} ({orderBook.spreadPct.toFixed(3)}%)
+                  Spread {formatPrice(quoteSpread, szDecimals)} ({quoteSpreadPct.toFixed(3)}%)
                 </span>
               </div>
 
               {/* Bids (anchored tightly below spread) */}
-              <div className="flex flex-1 flex-col justify-start">
+              <div data-testid="orderbook-bids" className="flex flex-1 flex-col justify-start">
                 {visibleBids.map((level) => {
                   const depthPct = Math.min(100, (level.total / maxBidTotal) * 100);
                   return (
                     <button
                       key={`bid-${level.price}`}
                       type="button"
-                      onClick={() => setSelectedLimitPrice(level.price)}
+                      data-testid="orderbook-bid-row"
+                      onClick={() => handlePickLevel(level.price)}
                       title="Click to populate Limit price"
                       className="relative grid grid-cols-3 items-center px-2.5 py-[3px] font-mono-num text-[11px] transition-opacity hover:opacity-90"
                     >
@@ -169,13 +194,13 @@ export function OrderBookPanel() {
                         }}
                       />
                       <span className="relative text-left font-medium" style={{ color: 'var(--long)' }}>
-                        {formatPrice(level.price)}
+                        {formatPrice(level.price, szDecimals)}
                       </span>
                       <span className="relative text-right" style={{ color: 'var(--text-primary)' }}>
-                        {formatSize(level.size, level.price)}
+                        {formatSize(level.size, level.price, szDecimals)}
                       </span>
                       <span className="relative text-right" style={{ color: 'var(--text-secondary)' }}>
-                        {formatSize(level.total, level.price)}
+                        {formatSize(level.total, level.price, szDecimals)}
                       </span>
                     </button>
                   );
@@ -201,10 +226,10 @@ export function OrderBookPanel() {
                 className="grid grid-cols-3 items-center px-2.5 py-[3px] font-mono-num text-[11px]"
               >
                 <span style={{ color: t.side === 'buy' ? 'var(--long)' : 'var(--short)' }}>
-                  {formatPrice(t.price)}
+                  {formatPrice(t.price, szDecimals)}
                 </span>
                 <span className="text-right" style={{ color: 'var(--text-primary)' }}>
-                  {formatSize(t.size, t.price)}
+                  {formatSize(t.size, t.price, szDecimals)}
                 </span>
                 <span className="text-right" style={{ color: 'var(--text-muted)' }}>
                   {formatTradeTime(t.timestamp)}

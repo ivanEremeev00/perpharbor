@@ -1,11 +1,12 @@
-import { ArrowUpRight, Palette, RotateCcw } from 'lucide-react';
-import { brandConfig } from '../config/brand.config';
+import { AlertTriangle, ArrowUpRight, Palette, RotateCcw } from 'lucide-react';
+import { brandConfig, computeMonogram, sanitizeSingleLineText } from '../config/brand.config';
 import {
   formatCompactUsd,
   formatFundingRate,
   formatPct,
   formatPrice,
 } from '../engine/perpMath';
+import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { useMarketStore } from '../store/marketStore';
 import { CoinSelector } from './CoinSelector';
@@ -21,33 +22,25 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
 
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const markets = useMarketStore((s) => s.markets);
-  const orderBook = useMarketStore((s) => s.orderBook);
   const feedMode = useMarketStore((s) => s.feedMode);
+  const effectiveFeed = useMarketStore((s) => s.effectiveFeed);
   const status = useMarketStore((s) => s.status);
   const statusReason = useMarketStore((s) => s.statusReason);
   const setFeedMode = useMarketStore((s) => s.setFeedMode);
 
+  const storageRecovered = usePaperStore((s) => s.storageRecovered);
+  const dismissStorageRecovered = usePaperStore((s) => s.dismissStorageRecovered);
+
   const market = markets[activeCoin];
-  const markPrice = market?.markPrice ?? orderBook?.midPrice ?? 0;
+  const markPrice = market?.markPrice ?? 0;
+  const szDecimals = market?.szDecimals;
   const change24h = market?.change24hPct ?? 0;
   const funding = market?.fundingRate ?? 0;
   const vol24h = market?.volume24hUsd ?? 0;
   const oi = market?.openInterestUsd ?? 0;
 
-  const displayBrand = brandName.trim() || brandConfig.brandName;
-  const monogram = (() => {
-    if (displayBrand === brandConfig.brandName) return brandConfig.logoAccent;
-    const words = displayBrand.split(/\s+/).filter(Boolean);
-    if (words.length >= 2) {
-      return words
-        .slice(0, 2)
-        .map((w) => w[0]?.toUpperCase() ?? '')
-        .join('');
-    }
-    const caps = displayBrand.match(/[A-Z]/g);
-    if (caps && caps.length >= 2) return caps.slice(0, 2).join('');
-    return displayBrand.slice(0, 2).toUpperCase();
-  })();
+  const displayBrand = sanitizeSingleLineText(brandName, brandConfig.brandName);
+  const monogram = computeMonogram(displayBrand);
 
   const statusDotColor =
     status === 'live'
@@ -57,6 +50,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
         : 'var(--warning)';
 
   const isPositiveChange = change24h >= 0;
+  const showOutageBanner = status === 'fallback_demo' || status === 'reconnecting';
 
   return (
     <div
@@ -92,14 +86,14 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
 
           <CoinSelector />
 
-          {/* Live mark price (desktop/tablet inline) */}
+          {/* Authoritative mark price (desktop/tablet inline) */}
           <div className="hidden items-baseline gap-1.5 sm:flex">
             <span
               data-testid="header-mark-price"
               className="font-mono-num text-sm font-semibold"
               style={{ color: 'var(--text-primary)' }}
             >
-              {markPrice > 0 ? `$${formatPrice(markPrice)}` : '—'}
+              {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals)}` : '—'}
             </span>
             <span
               className="font-mono-num text-[11px] font-medium"
@@ -143,9 +137,9 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
 
         {/* Right: Feed toggle, Try Your Brand, Reset Layout, White-Label CTA */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          {/* Feed Mode Toggle */}
+          {/* Feed Mode Toggle — reflects EFFECTIVE active source clearly (P1-01) */}
           <div
-            title={statusReason ?? (status === 'live' ? 'Connected to Hyperliquid mainnet WS' : 'Simulated perpetual feed')}
+            data-testid="feed-source-control"
             className="flex items-center rounded p-0.5 text-[11px] font-medium"
             style={{
               backgroundColor: 'var(--bg-elevated)',
@@ -158,8 +152,8 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
               onClick={() => setFeedMode('live')}
               className="flex items-center gap-1 rounded px-1.5 py-1 transition-colors sm:gap-1.5 sm:px-2"
               style={{
-                backgroundColor: feedMode === 'live' ? 'var(--bg-hover)' : 'transparent',
-                color: feedMode === 'live' ? 'var(--text-primary)' : 'var(--text-muted)',
+                backgroundColor: effectiveFeed === 'live' ? 'var(--bg-hover)' : 'transparent',
+                color: effectiveFeed === 'live' ? 'var(--text-primary)' : 'var(--text-muted)',
               }}
             >
               <span
@@ -177,11 +171,11 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
               onClick={() => setFeedMode('demo')}
               className="rounded px-1.5 py-1 transition-colors sm:px-2"
               style={{
-                backgroundColor: feedMode === 'demo' ? 'var(--bg-hover)' : 'transparent',
-                color: feedMode === 'demo' ? 'var(--text-primary)' : 'var(--text-muted)',
+                backgroundColor: effectiveFeed === 'demo' ? 'var(--bg-hover)' : 'transparent',
+                color: effectiveFeed === 'demo' ? 'var(--text-primary)' : 'var(--text-muted)',
               }}
             >
-              Demo
+              {status === 'fallback_demo' ? 'Demo (Fallback)' : 'Demo'}
             </button>
           </div>
 
@@ -236,6 +230,66 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
         </div>
       </header>
 
+      {/* Visible Feed Outage / Fallback Banner (P1-01) */}
+      {showOutageBanner && (
+        <div
+          data-testid="feed-outage-banner"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11px]"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderTop: '1px solid var(--warning)',
+            color: 'var(--warning)',
+          }}
+        >
+          <div className="flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              <strong>
+                {status === 'fallback_demo'
+                  ? 'Effective Source: Demo Feed (Fallback).'
+                  : 'Live HL Reconnecting.'}
+              </strong>{' '}
+              {statusReason ?? 'Live paper account is paused until fresh Hyperliquid data arrives.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedMode('live')}
+            className="rounded px-2 py-0.5 text-[10px] font-semibold"
+            style={{
+              backgroundColor: 'var(--bg-panel)',
+              border: '1px solid var(--border-strong)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            Retry Live HL
+          </button>
+        </div>
+      )}
+
+      {/* Storage Recovery Notice (P1-10) */}
+      {storageRecovered && (
+        <div
+          data-testid="storage-recovered-banner"
+          className="flex items-center justify-between gap-2 px-3 py-1 text-[11px]"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderTop: '1px solid var(--border-strong)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <span>Incompatible or damaged local paper account data was safely recovered.</span>
+          <button
+            type="button"
+            onClick={dismissStorageRecovered}
+            className="text-[10px] font-semibold hover:underline"
+            style={{ color: 'var(--accent)' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Mobile compact live ticker bar */}
       <div
         className="flex items-center justify-between px-2.5 py-1.5 text-[11px] sm:hidden"
@@ -250,7 +304,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
             className="font-mono-num text-xs font-bold"
             style={{ color: 'var(--text-primary)' }}
           >
-            {markPrice > 0 ? `$${formatPrice(markPrice)}` : '—'}
+            {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals)}` : '—'}
           </span>
           <span
             className="font-mono-num font-semibold"
