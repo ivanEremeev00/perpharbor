@@ -9,6 +9,8 @@ import {
   formatPrice,
   formatSize,
   formatUsd,
+  isLimitOrderMarketable,
+  quantizePrice,
   solveMaxAffordableOrder,
   validateBracketPrices,
   type OrderType,
@@ -54,18 +56,30 @@ export function OrderTicketPanel() {
   const markPrice = market?.markPrice ?? 0;
   const maxLeverage = Math.min(50, market?.maxLeverage ?? 40);
   const szDecimals = market?.szDecimals ?? 4;
+  const singleTierMaxNotionalUsd = market?.singleTierMaxNotionalUsd;
+
+  const activeTopQuote = topQuote && topQuote.coin === activeCoin ? topQuote : null;
+  const activeBook = orderBook && orderBook.coin === activeCoin ? orderBook : null;
 
   // Executable top-of-book quotes (fall back to authoritative mark price when quote not yet loaded)
   const bestAsk =
-    (topQuote && topQuote.coin === activeCoin && topQuote.bestAsk > 0 ? topQuote.bestAsk : 0) ||
-    (orderBook && orderBook.coin === activeCoin ? (orderBook.asks[0]?.price ?? 0) : 0) ||
+    (activeTopQuote && activeTopQuote.bestAsk > 0 ? activeTopQuote.bestAsk : 0) ||
+    (activeBook ? (activeBook.asks[0]?.price ?? 0) : 0) ||
     market?.bestAsk ||
     markPrice;
   const bestBid =
-    (topQuote && topQuote.coin === activeCoin && topQuote.bestBid > 0 ? topQuote.bestBid : 0) ||
-    (orderBook && orderBook.coin === activeCoin ? (orderBook.bids[0]?.price ?? 0) : 0) ||
+    (activeTopQuote && activeTopQuote.bestBid > 0 ? activeTopQuote.bestBid : 0) ||
+    (activeBook ? (activeBook.bids[0]?.price ?? 0) : 0) ||
     market?.bestBid ||
     markPrice;
+  const bestAskSize =
+    activeTopQuote && activeTopQuote.bestAsk > 0
+      ? activeTopQuote.bestAskSize
+      : activeBook?.asks[0]?.size;
+  const bestBidSize =
+    activeTopQuote && activeTopQuote.bestBid > 0
+      ? activeTopQuote.bestBidSize
+      : activeBook?.bids[0]?.size;
 
   const marketExecPrice = side === 'long' ? bestAsk : bestBid;
 
@@ -123,8 +137,11 @@ export function OrderTicketPanel() {
         maxLeverage,
         szDecimals,
         executionPrice,
+        executableBid: bestBid,
+        executableAsk: bestAsk,
         builderFeeBps,
         availableEquity: cashBalance,
+        singleTierMaxNotionalUsd,
         existingPosition: activePosition,
       }),
     [
@@ -135,8 +152,11 @@ export function OrderTicketPanel() {
       maxLeverage,
       szDecimals,
       executionPrice,
+      bestBid,
+      bestAsk,
       builderFeeBps,
       cashBalance,
+      singleTierMaxNotionalUsd,
       activePosition,
     ],
   );
@@ -169,16 +189,28 @@ export function OrderTicketPanel() {
     return eq;
   }, [cashBalance, positions, openOrders, markets]);
 
-  // Exact fee- and step-aware sizing solver (P2-05)
+  // Exact fee- and step-aware sizing solver using unified marketability check (P2-05)
   const handleQuickPct = (pct: number) => {
     if (executionPrice <= 0) return;
+
+    const quantizedLimit = orderType === 'limit' ? quantizePrice(executionPrice, szDecimals) : executionPrice;
+    const crossingLimit =
+      orderType === 'limit' && isLimitOrderMarketable(side, quantizedLimit, bestBid, bestAsk);
     const exchangeFeeBps =
-      orderType === 'limit' ? DEFAULT_EXCHANGE_MAKER_FEE_BPS : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
+      orderType === 'limit' && !crossingLimit
+        ? DEFAULT_EXCHANGE_MAKER_FEE_BPS
+        : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
+    const effectiveExecPrice = crossingLimit ? marketExecPrice : quantizedLimit;
 
     // If reducing an existing opposite-side position with low cash, allow sizing as % of existing position
-    if (orderType === 'market' && activePosition && activePosition.side !== side && cashBalance < 1) {
+    if (
+      (orderType === 'market' || crossingLimit) &&
+      activePosition &&
+      activePosition.side !== side &&
+      cashBalance < 1
+    ) {
       const reduceCoins = (activePosition.sizeCoins * pct) / 100;
-      const reduceUsd = reduceCoins * executionPrice;
+      const reduceUsd = reduceCoins * effectiveExecPrice;
       setSizeInput(sizeUnit === 'usd' ? reduceUsd.toFixed(2) : reduceCoins.toFixed(Math.min(6, szDecimals)));
       return;
     }
@@ -186,14 +218,17 @@ export function OrderTicketPanel() {
     const maxOrder = solveMaxAffordableOrder({
       availableEquity: cashBalance,
       leverage,
-      executionPrice,
+      executionPrice: effectiveExecPrice,
       exchangeFeeBps,
       builderFeeBps,
       szDecimals,
+      maxNotionalCapUsd: singleTierMaxNotionalUsd,
     });
 
     const targetCoins = (maxOrder.sizeCoins * pct) / 100;
-    const targetUsd = (maxOrder.notionalUsd * pct) / 100;
+    // For limit orders, USD input represents coins * limitPrice (so requestedCoins === targetCoins)
+    const usdPriceBasis = orderType === 'limit' ? quantizedLimit : effectiveExecPrice;
+    const targetUsd = targetCoins * usdPriceBasis;
 
     if (sizeUnit === 'usd') {
       setSizeInput(targetUsd >= 1 ? (Math.floor(targetUsd * 100) / 100).toString() : '0');
@@ -229,6 +264,7 @@ export function OrderTicketPanel() {
         leverage,
         maxLeverage,
         szDecimals,
+        singleTierMaxNotionalUsd,
         executionPrice: marketExecPrice,
         builderFeeBps,
         tpPrice: parsedTp,
@@ -247,10 +283,10 @@ export function OrderTicketPanel() {
 
     const limPx = parseFloat(limitPriceInput);
     const oppositeBookLevels =
-      orderBook && orderBook.coin === activeCoin
+      activeBook
         ? side === 'long'
-          ? orderBook.asks.map((l) => ({ price: l.price, size: l.size }))
-          : orderBook.bids.map((l) => ({ price: l.price, size: l.size }))
+          ? activeBook.asks.map((l) => ({ price: l.price, size: l.size }))
+          : activeBook.bids.map((l) => ({ price: l.price, size: l.size }))
         : undefined;
 
     const res = placeLimitOrder({
@@ -261,11 +297,16 @@ export function OrderTicketPanel() {
       leverage,
       maxLeverage,
       szDecimals,
+      singleTierMaxNotionalUsd,
       builderFeeBps,
       tpPrice: parsedTp,
       slPrice: parsedSl,
       executableBid: bestBid,
       executableAsk: bestAsk,
+      executableBidSize: bestBidSize,
+      executableAskSize: bestAskSize,
+      quoteTimestamp: activeTopQuote?.timestamp,
+      bookTimestamp: activeBook?.timestamp,
       oppositeBookLevels,
     });
     if (!res.ok) {
@@ -566,6 +607,16 @@ export function OrderTicketPanel() {
             style={{ backgroundColor: 'var(--short-bg)', color: 'var(--short)' }}
           >
             {bracketValidation.error}
+          </div>
+        )}
+
+        {preview.exceedsSingleTierLimit && (
+          <div
+            data-testid="tier-limit-error"
+            className="rounded px-2.5 py-1.5 text-[11px] font-medium"
+            style={{ backgroundColor: 'var(--short-bg)', color: 'var(--short)' }}
+          >
+            Exceeds single-tier notional limit for {activeCoin}
           </div>
         )}
 

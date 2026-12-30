@@ -10,7 +10,7 @@ import {
   type OrderBookSnapshot,
   type TopQuote,
 } from '../adapters';
-import { useMarketStore } from '../store/marketStore';
+import { mergeCandleSnapshotWithLive, useMarketStore } from '../store/marketStore';
 import { usePaperStore } from '../engine/paperStore';
 
 class MockWebSocket {
@@ -54,7 +54,25 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
 
   it('parses metaAndAssetCtxs, activeAssetCtx, l2Book, bbo, trades, and candleSnapshot', () => {
     const markets = parseMetaAndAssetCtxs([
-      { universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 40 }] },
+      {
+        universe: [
+          { name: 'BTC', szDecimals: 5, maxLeverage: 40, marginTableId: 56 },
+          { name: 'ARB', szDecimals: 1, maxLeverage: 10, marginTableId: 51 },
+        ],
+        marginTables: [
+          [56, { description: 'btc', marginTiers: [{ lowerBound: '0.0', maxLeverage: 40 }] }],
+          [
+            51,
+            {
+              description: 'tiered 10x',
+              marginTiers: [
+                { lowerBound: '0.0', maxLeverage: 10 },
+                { lowerBound: '3000000.0', maxLeverage: 5 },
+              ],
+            },
+          ],
+        ],
+      },
       [
         {
           markPx: '50000.5',
@@ -64,10 +82,20 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
           openInterest: '1000',
           dayNtlVlm: '1000000000',
         },
+        {
+          markPx: '1.0',
+          midPx: '1.0',
+          prevDayPx: '1.0',
+          funding: '0.00001',
+          openInterest: '10000',
+          dayNtlVlm: '100000',
+        },
       ],
     ]);
     expect(markets.BTC?.markPrice).toBe(50000.5);
     expect(markets.BTC?.midPrice).toBe(50001.0);
+    expect(markets.BTC?.singleTierMaxNotionalUsd).toBeNull();
+    expect(markets.ARB?.singleTierMaxNotionalUsd).toBe(3_000_000);
 
     const ctx = parseHlWsMessage({
       channel: 'activeAssetCtx',
@@ -194,9 +222,9 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     adapter.subscribeMarket('DOGE', '5m');
     await new Promise((r) => setTimeout(r, 20));
 
-    // Now delayed BTC/15m and metadata resolve late
-    resolveMeta([]);
-    resolveBtcCandles([{ t: 1700000000000, o: '49800', h: '49900', l: '49700', c: '49805', v: '100' }]);
+    // Now delayed BTC/15m and metadata resolve late (BTC may already have been aborted before res.json()!)
+    resolveMeta?.([]);
+    resolveBtcCandles?.([{ t: 1700000000000, o: '49800', h: '49900', l: '49700', c: '49805', v: '100' }]);
     await new Promise((r) => setTimeout(r, 20));
 
     adapter.disconnect();
@@ -415,6 +443,96 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     expect(usePaperStore.getState().accounts.live.tradeHistory[0]?.coin).toBe('ETH');
 
     adapter.disconnect();
+  });
+
+  it('aborts held REST response bodies past deadline and expires stale WS quotes on silence (P1-05)', async () => {
+    vi.useFakeTimers();
+    try {
+      const capturedSignals: AbortSignal[] = [];
+      const sockets: MockWebSocket[] = [];
+      const expiredReasons: string[] = [];
+      const statuses: string[] = [];
+
+      const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        if (init?.signal) capturedSignals.push(init.signal);
+        // Headers return immediately, but body (`res.json()`) stalls forever!
+        return {
+          ok: true,
+          json: () => new Promise(() => {}),
+        };
+      });
+
+      const adapter = new HyperliquidPublicAdapter({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        webSocketFactory: () => {
+          const s = new MockWebSocket();
+          sockets.push(s);
+          return s as unknown as WebSocket;
+        },
+        restTimeoutMs: 60,
+        wsStaleTimeoutMs: 120,
+        maxReconnectAttempts: 2,
+      });
+
+      adapter.connect('BTC', '15m', {
+        onStatus: (st) => statuses.push(st),
+        onQuoteExpired: (reason) => expiredReasons.push(reason),
+        onMarkets: () => {},
+        onMarkPrices: () => {},
+        onMids: () => {},
+        onTopQuote: () => {},
+        onOrderBook: () => {},
+        onTrades: () => {},
+        onCandlesSnapshot: () => {},
+        onCandleUpdate: () => {},
+      });
+
+      // Open WS and deliver one valid quote so feed becomes live
+      sockets[0]!.triggerOpen();
+      sockets[0]!.triggerMessage({
+        channel: 'bbo',
+        data: {
+          coin: 'BTC',
+          time: 1000,
+          bbo: [
+            { px: '50000', sz: '2', n: 1 },
+            { px: '50001', sz: '2', n: 1 },
+          ],
+        },
+      });
+      expect(statuses).toContain('live');
+
+      // Advance past 60ms REST timeout -> held response body signals MUST be aborted!
+      await vi.advanceTimersByTimeAsync(75);
+      expect(capturedSignals.length).toBeGreaterThanOrEqual(2);
+      expect(capturedSignals.every((sig) => sig.aborted)).toBe(true);
+
+      // Advance past 120ms WS silence threshold -> watchdog expires quotes & flips to reconnecting!
+      await vi.advanceTimersByTimeAsync(120);
+      expect(expiredReasons.length).toBeGreaterThanOrEqual(1);
+      expect(statuses[statuses.length - 1]).toBe('reconnecting');
+
+      adapter.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('merges late REST candle snapshots by timestamp without clobbering newer WS bars (P2-07)', () => {
+    const existingWsBars: CandleBar[] = [
+      { time: 1800, open: 100, high: 106, low: 99, close: 105, volume: 40 },
+      { time: 2700, open: 105, high: 109, low: 104, close: 108, volume: 22 },
+    ];
+    const lateRestSnapshot: CandleBar[] = [
+      { time: 900, open: 95, high: 100, low: 94, close: 98, volume: 30 },
+      { time: 1800, open: 100, high: 103, low: 99, close: 102, volume: 18 },
+    ];
+
+    const merged = mergeCandleSnapshotWithLive(existingWsBars, lateRestSnapshot);
+    expect(merged.map((b) => b.time)).toEqual([900, 1800, 2700]);
+    expect(merged[0]?.close).toBe(98);
+    expect(merged[1]?.close).toBe(105); // Newer WS close preserved at overlap bucket 1800!
+    expect(merged[2]?.close).toBe(108); // Newer WS bar 2700 preserved!
   });
 
   it('falls back cleanly to Demo when live REST/WS fails (P1-01, P1-05)', async () => {

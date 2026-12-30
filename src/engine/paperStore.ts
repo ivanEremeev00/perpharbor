@@ -2,15 +2,19 @@ import { create } from 'zustand';
 import type { FeedMode } from '../adapters/types';
 import { clampBuilderFeeBps } from '../config/brand.config';
 import {
+  addSizeCoins,
   calcFeeBreakdown,
   calcInitialMargin,
   calcIsolatedLiquidationPrice,
   clampLeverage,
   DEFAULT_EXCHANGE_MAKER_FEE_BPS,
   DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+  DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD,
+  isLimitOrderMarketable,
   quantizePrice,
   quantizeSize,
   settleIsolatedClose,
+  subtractSizeCoins,
   validateBracketPrices,
   type OrderType,
   type Side,
@@ -101,6 +105,7 @@ export interface PlaceMarketOrderInput {
   leverage: number;
   maxLeverage?: number;
   szDecimals?: number;
+  singleTierMaxNotionalUsd?: number | null;
   executionPrice: number;
   builderFeeBps: number;
   tpPrice?: number | null;
@@ -116,12 +121,20 @@ export interface PlaceLimitOrderInput {
   leverage: number;
   maxLeverage?: number;
   szDecimals?: number;
+  singleTierMaxNotionalUsd?: number | null;
   builderFeeBps: number;
   tpPrice?: number | null;
   slPrice?: number | null;
   /** Current executable opposite-side quote for marketable limit detection (P1-14) */
   executableBid?: number;
   executableAsk?: number;
+  /** Explicit top-of-book available sizes (0 means zero liquidity, never unlimited) (P1-14) */
+  executableBidSize?: number;
+  executableAskSize?: number;
+  /** Timestamp of executable BBO quote */
+  quoteTimestamp?: number;
+  /** Timestamp of oppositeBookLevels L2 snapshot */
+  bookTimestamp?: number;
   /** Optional L2 depth levels on the opposite side for realistic marketable-limit sweeps */
   oppositeBookLevels?: readonly BookLiquidityLevel[];
   feed?: FeedMode;
@@ -449,6 +462,7 @@ function executeFillOnLedger(
     leverage: number;
     maxLeverage: number;
     szDecimals: number;
+    singleTierMaxNotionalUsd?: number | null;
     executionPrice: number;
     orderType: OrderType;
     exchangeFeeBps: number;
@@ -490,7 +504,24 @@ function executeFillOnLedger(
   let nextCash = cashPool;
   const fills: PaperFill[] = [];
 
+  const tierCap =
+    params.singleTierMaxNotionalUsd === null
+      ? Infinity
+      : isFinitePositive(params.singleTierMaxNotionalUsd)
+        ? params.singleTierMaxNotionalUsd
+        : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
+
   if (!existing) {
+    if (sizeUsd > tierCap + 1e-6) {
+      return {
+        next: ledger,
+        result: {
+          ok: false,
+          error: `Position notional exceeds single-tier limit ($${tierCap.toLocaleString('en-US')}) for ${coin}`,
+        },
+      };
+    }
+
     // Validate brackets strictly against entry price (P1-08)
     const bracketCheck = validateBracketPrices(side, executionPrice, tpPrice, slPrice);
     if (!bracketCheck.valid) {
@@ -538,13 +569,24 @@ function executeFillOnLedger(
       timestamp: Date.now(),
     });
   } else if (existing.side === side) {
+    const totalSize = addSizeCoins(existing.sizeCoins, quantizedCoins, szDecimals);
+    const projectedNotional = totalSize * executionPrice;
+    if (projectedNotional > tierCap + 1e-6) {
+      return {
+        next: ledger,
+        result: {
+          ok: false,
+          error: `Combined position notional exceeds single-tier limit ($${tierCap.toLocaleString('en-US')}) for ${coin}`,
+        },
+      };
+    }
+
     const addedMargin = calcInitialMargin(sizeUsd, leverage);
     const needed = addedMargin + fees.totalFee;
     if (needed > cashPool + 1e-6) {
       return { next: ledger, result: { ok: false, error: 'Insufficient available equity' } };
     }
 
-    const totalSize = existing.sizeCoins + quantizedCoins;
     const weightedEntry =
       (existing.entryPrice * existing.sizeCoins + executionPrice * quantizedCoins) / totalSize;
     const mergedTp = tpPrice ?? existing.tpPrice;
@@ -615,10 +657,10 @@ function executeFillOnLedger(
     });
 
     nextCash = cashPool + settlement.returnedToCash;
-    const remainingOldCoins = existing.sizeCoins - closeCoins;
-    const flipCoins = quantizeSize(quantizedCoins - closeCoins, szDecimals);
+    const remainingOldCoins = subtractSizeCoins(existing.sizeCoins, closeCoins, szDecimals);
+    const flipCoins = subtractSizeCoins(quantizedCoins, closeCoins, szDecimals);
 
-    if (remainingOldCoins > 1e-9) {
+    if (remainingOldCoins > 0) {
       const remainingMargin = Math.max(0, existing.margin - releasedMargin);
       nextPositions[coin] = {
         ...existing,
@@ -646,13 +688,22 @@ function executeFillOnLedger(
         realizedPnl: settlement.realizedPnl,
         timestamp: Date.now(),
       });
-    } else if (flipCoins > 1e-9 && flipCoins * executionPrice >= 1) {
+    } else if (flipCoins > 0 && flipCoins * executionPrice >= 1) {
+      const flipNotional = flipCoins * executionPrice;
+      if (flipNotional > tierCap + 1e-6) {
+        return {
+          next: ledger,
+          result: {
+            ok: false,
+            error: `Flipped position notional exceeds single-tier limit ($${tierCap.toLocaleString('en-US')}) for ${coin}`,
+          },
+        };
+      }
       const bracketCheck = validateBracketPrices(side, executionPrice, tpPrice, slPrice);
       if (!bracketCheck.valid) {
         return { next: ledger, result: { ok: false, error: bracketCheck.error } };
       }
 
-      const flipNotional = flipCoins * executionPrice;
       const flipMargin = calcInitialMargin(flipNotional, leverage);
       const flipFees = calcFeeBreakdown(flipNotional, exchangeFeeBps, builderFeeBps);
       if (flipMargin + flipFees.totalFee > nextCash + 1e-6) {
@@ -765,7 +816,7 @@ function closePositionOnLedger(
     coin,
     side: pos.side,
     action,
-    orderType: action === 'tp' ? 'limit' : 'market',
+    orderType: 'market',
     price: exitPrice,
     sizeCoins: pos.sizeCoins,
     notionalUsd: notional,
@@ -921,6 +972,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       leverage: input.leverage,
       maxLeverage,
       szDecimals,
+      singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
       executionPrice: input.executionPrice,
       orderType: 'market',
       exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
@@ -963,26 +1015,52 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals) : null;
     const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
 
-    // Detect whether this limit order is immediately marketable against current executable quote (P1-14)
+    // Detect whether this limit order is immediately marketable using unified helper (P1-14, P2-05)
     const execPrice =
       input.side === 'long'
         ? (isFinitePositive(input.executableAsk) ? input.executableAsk : 0)
         : (isFinitePositive(input.executableBid) ? input.executableBid : 0);
 
-    const isMarketable =
-      execPrice > 0 &&
-      (input.side === 'long' ? limitPrice >= execPrice : limitPrice <= execPrice);
+    const isMarketable = isLimitOrderMarketable(
+      input.side,
+      limitPrice,
+      input.executableBid,
+      input.executableAsk,
+    );
+
+    const tierCap =
+      input.singleTierMaxNotionalUsd === null
+        ? Infinity
+        : isFinitePositive(input.singleTierMaxNotionalUsd)
+          ? input.singleTierMaxNotionalUsd
+          : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
 
     let working = s.accounts[feed];
 
     if (isMarketable) {
-      // Build executable slices within limitPrice from L2 levels if provided, else top-of-book
-      const eligibleLevels: BookLiquidityLevel[] =
-        input.oppositeBookLevels && input.oppositeBookLevels.length > 0
-          ? input.oppositeBookLevels.filter((lvl) =>
-              input.side === 'long' ? lvl.price <= limitPrice : lvl.price >= limitPrice,
-            )
-          : [{ price: execPrice, size: requestedCoins }];
+      // Reconcile L2 book snapshot vs newer BBO quote timestamps (P1-14):
+      // If BBO is strictly newer than the last L2 snapshot, NEVER sweep stale L2 levels!
+      const bboIsNewerThanBook =
+        typeof input.quoteTimestamp === 'number' &&
+        typeof input.bookTimestamp === 'number' &&
+        input.quoteTimestamp > input.bookTimestamp;
+
+      const explicitTopSize =
+        input.side === 'long' ? input.executableAskSize : input.executableBidSize;
+
+      let eligibleLevels: BookLiquidityLevel[];
+      if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
+        eligibleLevels = input.oppositeBookLevels.filter(
+          (lvl) =>
+            lvl.size > 0 &&
+            (input.side === 'long' ? lvl.price <= limitPrice : lvl.price >= limitPrice),
+        );
+      } else if (typeof explicitTopSize === 'number') {
+        // Explicit 0 size fills 0 coins (never falls back to unlimited!) (P1-14)
+        eligibleLevels = explicitTopSize > 0 ? [{ price: execPrice, size: explicitTopSize }] : [];
+      } else {
+        eligibleLevels = [{ price: execPrice, size: requestedCoins }];
+      }
 
       // Validate brackets against the worst marketable execution price (best quote)
       const firstFillPx = eligibleLevels[0]?.price ?? execPrice;
@@ -1006,6 +1084,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           leverage,
           maxLeverage,
           szDecimals,
+          singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
           executionPrice: level.price,
           orderType: 'market', // Marketable limit crosses the spread -> taker fee!
           exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
@@ -1018,15 +1097,17 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           break;
         }
         working = next;
-        remainingCoins = quantizeSize(remainingCoins - fillCoins, szDecimals);
-        filledCoinsTotal += fillCoins;
+        // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333) (P2-02)
+        remainingCoins = subtractSizeCoins(remainingCoins, fillCoins, szDecimals);
+        filledCoinsTotal = addSizeCoins(filledCoinsTotal, fillCoins, szDecimals);
       }
 
-      // If residual coins remain after exhausting book liquidity inside limit, rest residual as maker limit
+      // Rest any unfilled residual on the book ONLY if it passes margin, bracket, and tier checks
+      let residualCommitted = false;
       if (remainingCoins > 0 && remainingCoins * limitPrice >= 1) {
         const resBracket = validateBracketPrices(input.side, limitPrice, quantizedTp, quantizedSl);
-        if (resBracket.valid) {
-          const residualUsd = remainingCoins * limitPrice;
+        const residualUsd = remainingCoins * limitPrice;
+        if (resBracket.valid && residualUsd <= tierCap + 1e-6) {
           const reservedMargin = calcInitialMargin(residualUsd, leverage);
           const makerFees = calcFeeBreakdown(residualUsd, DEFAULT_EXCHANGE_MAKER_FEE_BPS, builderFeeBps);
           const totalReserve = reservedMargin + makerFees.totalFee;
@@ -1057,20 +1138,30 @@ export const usePaperStore = create<PaperState>((set, get) => ({
               openOrders: [...working.openOrders, residualOrder],
               orderSeq: nextSeq,
             };
+            residualCommitted = true;
           }
         }
+      }
+
+      if (filledCoinsTotal === 0 && !residualCommitted) {
+        return { ok: false, error: 'No executable liquidity or margin available at limit price' };
       }
 
       const nextAccounts = { ...s.accounts, [feed]: working };
       set(projectActive(s.activeFeed, nextAccounts));
       savePaperAccounts(nextAccounts);
-      return {
-        ok: true,
-        message:
-          remainingCoins > 0 && remainingCoins * limitPrice >= 1
-            ? 'Marketable limit partially filled at quote; residual resting on book'
-            : 'Marketable limit filled immediately at executable quote (taker)',
-      };
+
+      // Derive message strictly from committed outcome (P1-14)
+      let message = 'Marketable limit filled immediately at executable quote (taker)';
+      if (filledCoinsTotal === 0 && residualCommitted) {
+        message = 'No immediate liquidity at quote; resting as passive limit order';
+      } else if (residualCommitted) {
+        message = 'Marketable limit partially filled at quote; residual resting on book';
+      } else if (remainingCoins > 0) {
+        message = 'Marketable limit partially filled at available liquidity (unfilled remainder cancelled)';
+      }
+
+      return { ok: true, message };
     }
 
     // Strictly passive resting maker limit order
@@ -1080,6 +1171,12 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     }
 
     const quantizedNotional = requestedCoins * limitPrice;
+    if (quantizedNotional > tierCap + 1e-6) {
+      return {
+        ok: false,
+        error: `Limit order notional exceeds single-tier limit ($${tierCap.toLocaleString('en-US')}) for ${input.coin}`,
+      };
+    }
     const reservedMargin = calcInitialMargin(quantizedNotional, leverage);
     const makerFees = calcFeeBreakdown(quantizedNotional, DEFAULT_EXCHANGE_MAKER_FEE_BPS, builderFeeBps);
     const totalReserve = reservedMargin + makerFees.totalFee;
@@ -1147,12 +1244,10 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     }
 
     const ledger = s.accounts[feed];
-    const exchangeFeeBps =
-      action === 'tp' ? DEFAULT_EXCHANGE_MAKER_FEE_BPS : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
     const { next, result } = closePositionOnLedger(ledger, {
       coin,
       exitPrice,
-      exchangeFeeBps,
+      exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
       builderFeeBps: clampBuilderFeeBps(builderFeeBps),
       action,
     });
@@ -1288,14 +1383,15 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       }
     }
 
-    // 3. Mark-driven Take Profit (limit TP fills at validated TP level)
+    // 3. Mark-driven Take Profit (Market TP: executes at observed executable quote with taker fee,
+    // never inventing liquidity at tpPrice above bestBid or below bestAsk!) (P1-08)
     if (pos.tpPrice !== null) {
       const tpHit = pos.side === 'long' ? markPrice >= pos.tpPrice : markPrice <= pos.tpPrice;
       if (tpHit) {
         const { next, result } = closePositionOnLedger(ledger, {
           coin,
-          exitPrice: pos.tpPrice,
-          exchangeFeeBps: DEFAULT_EXCHANGE_MAKER_FEE_BPS,
+          exitPrice: executableExit,
+          exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
           builderFeeBps: safeBuilderBps,
           action: 'tp',
         });
@@ -1314,92 +1410,93 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     if (!isFinitePositive(bestBid) && !isFinitePositive(bestAsk)) return;
 
     const ledger = s.accounts[feed];
-    const matching = ledger.openOrders.filter((o) => {
-      if (o.coin !== coin) return false;
-      if (o.side === 'long') return isFinitePositive(bestAsk) && bestAsk <= o.limitPrice;
-      return isFinitePositive(bestBid) && bestBid >= o.limitPrice;
-    });
 
-    if (matching.length === 0) return;
+    // Partition buys and sells independently so opposite-side orders NEVER distort price priority (P2-08)
+    const matchingLongs = ledger.openOrders
+      .filter((o) => o.coin === coin && o.side === 'long' && isFinitePositive(bestAsk) && bestAsk <= o.limitPrice)
+      .sort((a, b) => b.limitPrice - a.limitPrice || a.seq - b.seq);
 
-    // Price-time priority: best limit price first, then earliest sequence number (FIFO) (P2-08)
-    const prioritized = [...matching].sort((a, b) => {
-      if (a.side === b.side) {
-        if (a.limitPrice !== b.limitPrice) {
-          return a.side === 'long' ? b.limitPrice - a.limitPrice : a.limitPrice - b.limitPrice;
-        }
-      }
-      return a.seq - b.seq;
-    });
+    const matchingShorts = ledger.openOrders
+      .filter((o) => o.coin === coin && o.side === 'short' && isFinitePositive(bestBid) && bestBid >= o.limitPrice)
+      .sort((a, b) => a.limitPrice - b.limitPrice || a.seq - b.seq);
 
-    let remainingAskLiquidity = isFinitePositive(askSize) ? askSize : Infinity;
-    let remainingBidLiquidity = isFinitePositive(bidSize) ? bidSize : Infinity;
+    if (matchingLongs.length === 0 && matchingShorts.length === 0) return;
+
+    // Explicit numeric 0 size means ZERO liquidity (never fall back to Infinity!) (P1-14)
+    let remainingAskLiquidity =
+      typeof askSize === 'number' ? (Number.isFinite(askSize) && askSize > 0 ? askSize : 0) : Infinity;
+    let remainingBidLiquidity =
+      typeof bidSize === 'number' ? (Number.isFinite(bidSize) && bidSize > 0 ? bidSize : 0) : Infinity;
 
     const updatedOrdersById = new Map<string, PaperLimitOrder | null>();
     let working: PaperAccountLedger = { ...ledger };
 
-    for (const order of prioritized) {
-      const availableLiq = order.side === 'long' ? remainingAskLiquidity : remainingBidLiquidity;
-      if (availableLiq <= 0) continue;
+    const processSideOrders = (orders: readonly PaperLimitOrder[], isLongSide: boolean) => {
+      for (const order of orders) {
+        const availableLiq = isLongSide ? remainingAskLiquidity : remainingBidLiquidity;
+        if (availableLiq <= 0) break;
 
-      const fillCoins =
-        availableLiq === Infinity
-          ? order.sizeCoins
-          : quantizeSize(Math.min(order.sizeCoins, availableLiq), order.szDecimals);
-      if (fillCoins <= 0 || fillCoins * order.limitPrice < 1) continue;
+        const fillCoins =
+          availableLiq === Infinity
+            ? order.sizeCoins
+            : quantizeSize(Math.min(order.sizeCoins, availableLiq), order.szDecimals);
+        if (fillCoins <= 0 || fillCoins * order.limitPrice < 1) continue;
 
-      const fillRatio = Math.min(1, fillCoins / order.sizeCoins);
-      const isFullFill = fillCoins >= order.sizeCoins - 1e-12 || (order.sizeCoins - fillCoins) * order.limitPrice < 1;
-      const actualFillCoins = isFullFill ? order.sizeCoins : fillCoins;
-      const usedMargin = isFullFill ? order.reservedMargin : order.reservedMargin * fillRatio;
-      const usedFee = isFullFill ? order.reservedFee : order.reservedFee * fillRatio;
+        const leftAfterFill = subtractSizeCoins(order.sizeCoins, fillCoins, order.szDecimals);
+        const isFullFill = leftAfterFill <= 0 || leftAfterFill * order.limitPrice < 1;
+        const actualFillCoins = isFullFill ? order.sizeCoins : fillCoins;
+        const fillRatio = Math.min(1, actualFillCoins / order.sizeCoins);
+        const usedMargin = isFullFill ? order.reservedMargin : order.reservedMargin * fillRatio;
+        const usedFee = isFullFill ? order.reservedFee : order.reservedFee * fillRatio;
 
-      // Fill at limitPrice using the order's SNAPSHOTTED maker + builder fee terms (P2-08)
-      const { next, result } = executeFillOnLedger(working, {
-        coin: order.coin,
-        side: order.side,
-        sizeCoins: actualFillCoins,
-        leverage: order.leverage,
-        maxLeverage: order.maxLeverage,
-        szDecimals: order.szDecimals,
-        executionPrice: order.limitPrice,
-        orderType: 'limit',
-        exchangeFeeBps: order.exchangeMakerFeeBps,
-        builderFeeBps: order.builderFeeBps,
-        tpPrice: order.tpPrice,
-        slPrice: order.slPrice,
-        prefundedAmount: usedMargin + usedFee,
-      });
+        // Fill at limitPrice using the order's SNAPSHOTTED maker + builder fee terms (P2-08)
+        const { next, result } = executeFillOnLedger(working, {
+          coin: order.coin,
+          side: order.side,
+          sizeCoins: actualFillCoins,
+          leverage: order.leverage,
+          maxLeverage: order.maxLeverage,
+          szDecimals: order.szDecimals,
+          executionPrice: order.limitPrice,
+          orderType: 'limit',
+          exchangeFeeBps: order.exchangeMakerFeeBps,
+          builderFeeBps: order.builderFeeBps,
+          tpPrice: order.tpPrice,
+          slPrice: order.slPrice,
+          prefundedAmount: usedMargin + usedFee,
+        });
 
-      if (result.ok) {
-        working = next;
-        if (order.side === 'long' && remainingAskLiquidity !== Infinity) {
-          remainingAskLiquidity = Math.max(0, remainingAskLiquidity - actualFillCoins);
-        } else if (order.side === 'short' && remainingBidLiquidity !== Infinity) {
-          remainingBidLiquidity = Math.max(0, remainingBidLiquidity - actualFillCoins);
-        }
+        if (result.ok) {
+          working = next;
+          if (isLongSide && remainingAskLiquidity !== Infinity) {
+            remainingAskLiquidity = subtractSizeCoins(remainingAskLiquidity, actualFillCoins, order.szDecimals);
+          } else if (!isLongSide && remainingBidLiquidity !== Infinity) {
+            remainingBidLiquidity = subtractSizeCoins(remainingBidLiquidity, actualFillCoins, order.szDecimals);
+          }
 
-        if (isFullFill) {
-          updatedOrdersById.set(order.id, null);
+          if (isFullFill) {
+            updatedOrdersById.set(order.id, null);
+          } else {
+            updatedOrdersById.set(order.id, {
+              ...order,
+              sizeCoins: leftAfterFill,
+              sizeUsd: leftAfterFill * order.limitPrice,
+              reservedMargin: Math.max(0, order.reservedMargin - usedMargin),
+              reservedFee: Math.max(0, order.reservedFee - usedFee),
+            });
+          }
         } else {
-          const leftCoins = quantizeSize(order.sizeCoins - actualFillCoins, order.szDecimals);
-          updatedOrdersById.set(order.id, {
-            ...order,
-            sizeCoins: leftCoins,
-            sizeUsd: leftCoins * order.limitPrice,
-            reservedMargin: Math.max(0, order.reservedMargin - usedMargin),
-            reservedFee: Math.max(0, order.reservedFee - usedFee),
-          });
+          working = {
+            ...working,
+            cashBalance: working.cashBalance + order.reservedMargin + order.reservedFee,
+          };
+          updatedOrdersById.set(order.id, null);
         }
-      } else {
-        // Refund full reservation if fill cannot complete
-        working = {
-          ...working,
-          cashBalance: working.cashBalance + order.reservedMargin + order.reservedFee,
-        };
-        updatedOrdersById.set(order.id, null);
       }
-    }
+    };
+
+    processSideOrders(matchingLongs, true);
+    processSideOrders(matchingShorts, false);
 
     if (updatedOrdersById.size === 0) return;
 

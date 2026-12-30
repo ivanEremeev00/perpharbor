@@ -30,6 +30,8 @@ export interface MarketTicker {
   volume24hUsd: number;
   maxLeverage: number;
   szDecimals: number;
+  /** Upper notional bound (USD) of the first Hyperliquid margin tier (null = single tier uncapped) */
+  singleTierMaxNotionalUsd?: number | null;
 }
 
 export interface OrderBookLevel {
@@ -93,6 +95,8 @@ export type FeedConnectionStatus =
 
 export interface FeedCallbacks {
   onStatus: (status: FeedConnectionStatus, reason?: string) => void;
+  /** Fires when live WS quote stream goes silent past freshness threshold (P1-05) */
+  onQuoteExpired?: (reason: string) => void;
   onMarkets: (markets: Record<string, MarketTicker>, replace?: boolean) => void;
   /** Authoritative exchange mark prices (independent of active coin tab) */
   onMarkPrices: (marks: Record<string, number>) => void;

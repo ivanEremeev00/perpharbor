@@ -35,6 +35,36 @@ function normalizeCandles(bars: readonly CandleBar[]): CandleBar[] {
     : deduped;
 }
 
+/**
+ * Merges a REST candle snapshot with already-buffered live WS bars (P2-07):
+ * - Preserves all historical bars from `snapshotBars`
+ * - Preserves any newer live WS bars (`time > snapshotMaxTime`) and keeps the newer
+ *   live WS bar at the overlap bucket (`time === snapshotMaxTime`) so late REST
+ *   responses never clobber fresh WS ticks.
+ */
+export function mergeCandleSnapshotWithLive(
+  existingBars: readonly CandleBar[],
+  snapshotBars: readonly CandleBar[],
+): CandleBar[] {
+  const normalizedSnap = normalizeCandles(snapshotBars);
+  if (existingBars.length === 0) return normalizedSnap;
+  if (normalizedSnap.length === 0) return normalizeCandles(existingBars);
+
+  const snapshotMaxTime = normalizedSnap[normalizedSnap.length - 1]!.time;
+  const byTime = new Map<number, CandleBar>();
+
+  for (const bar of normalizedSnap) {
+    byTime.set(bar.time, bar);
+  }
+  for (const liveBar of existingBars) {
+    if (liveBar.time >= snapshotMaxTime) {
+      byTime.set(liveBar.time, liveBar);
+    }
+  }
+
+  return normalizeCandles(Array.from(byTime.values()));
+}
+
 function upsertCandleBar(existing: readonly CandleBar[], bar: CandleBar): CandleBar[] {
   if (existing.length === 0) return [bar];
   const last = existing[existing.length - 1]!;
@@ -159,6 +189,25 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         });
       },
 
+      onQuoteExpired: (reason) => {
+        if (get().feedSession !== nextSession) return;
+        // Expire stale executable quotes immediately and pause live paper execution (P1-05)
+        usePaperStore.getState().setLiveExecutionPaused(true);
+        set((s) => {
+          const clearedMarkets: Record<string, MarketTicker> = {};
+          for (const [k, m] of Object.entries(s.markets)) {
+            clearedMarkets[k] = { ...m, bestBid: 0, bestAsk: 0 };
+          }
+          return {
+            status: 'reconnecting',
+            statusReason: reason,
+            topQuote: null,
+            orderBook: null,
+            markets: clearedMarkets,
+          };
+        });
+      },
+
       onMarkets: (incoming, replace = false) => {
         if (get().feedSession !== nextSession) return;
         const cur = get();
@@ -196,10 +245,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         const state = get();
         const feed = state.effectiveFeed;
 
-        // Fresh live marks confirm live market connectivity for mark-based risk evaluation
-        if (feed === 'live' && state.status === 'live') {
-          usePaperStore.getState().setLiveExecutionPaused(false);
-        }
+        // Note: REST mark updates alone NEVER unpause live execution while WS quotes are silent (P1-05)
 
         set((s) => {
           const updated = { ...s.markets };
@@ -327,11 +373,13 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (coin !== cur.activeCoin || timeframe !== cur.activeTimeframe) return;
 
         const key = bufferKey(cur.effectiveFeed, coin, timeframe);
-        const normalized = normalizeCandles(incoming);
+        const existing = cur.candleBuffers[key] ?? [];
+        // Merge snapshot with any newer WS bars without clobbering fresh ticks (P2-07)
+        const merged = mergeCandleSnapshotWithLive(existing, incoming);
         set((s) => ({
-          candleBuffers: { ...s.candleBuffers, [key]: normalized },
-          candles: normalized,
-          latestCandle: normalized[normalized.length - 1] ?? null,
+          candleBuffers: { ...s.candleBuffers, [key]: merged },
+          candles: merged,
+          latestCandle: merged[merged.length - 1] ?? null,
           candleVersion: s.candleVersion + 1,
         }));
       },

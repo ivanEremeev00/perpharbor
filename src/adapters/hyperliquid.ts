@@ -18,7 +18,15 @@ interface HlUniverseAsset {
   name: string;
   szDecimals?: number;
   maxLeverage?: number;
+  marginTableId?: number;
 }
+
+interface HlMarginTierRaw {
+  lowerBound?: string;
+  maxLeverage?: number;
+}
+
+type HlMarginTableEntry = [number, { description?: string; marginTiers?: HlMarginTierRaw[] }];
 
 interface HlAssetCtx {
   markPx?: string;
@@ -81,10 +89,31 @@ function toNum(v: unknown, fallback = 0): number {
 
 export function parseMetaAndAssetCtxs(payload: unknown): Record<string, MarketTicker> {
   if (!Array.isArray(payload) || payload.length < 2) return {};
-  const meta = payload[0] as { universe?: HlUniverseAsset[] } | null;
+  const meta = payload[0] as {
+    universe?: HlUniverseAsset[];
+    marginTables?: HlMarginTableEntry[];
+  } | null;
   const ctxs = payload[1] as HlAssetCtx[] | null;
   if (!meta?.universe || !Array.isArray(meta.universe) || !Array.isArray(ctxs)) {
     return {};
+  }
+
+  // Parse Hyperliquid marginTables to determine each asset's exact first-tier upper bound (P1-07/P2)
+  const singleTierCaps = new Map<number, number | null>();
+  if (Array.isArray(meta.marginTables)) {
+    for (const entry of meta.marginTables) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const [tableId, def] = entry;
+      const tiers = def?.marginTiers;
+      if (typeof tableId === 'number' && Array.isArray(tiers)) {
+        if (tiers.length >= 2) {
+          const secondLower = toNum(tiers[1]?.lowerBound);
+          singleTierCaps.set(tableId, secondLower > 0 ? secondLower : null);
+        } else {
+          singleTierCaps.set(tableId, null);
+        }
+      }
+    }
   }
 
   const result: Record<string, MarketTicker> = {};
@@ -101,6 +130,11 @@ export function parseMetaAndAssetCtxs(payload: unknown): Record<string, MarketTi
 
     const change24hPct = prevDayPrice > 0 ? ((markPrice - prevDayPrice) / prevDayPrice) * 100 : 0;
     const oiCoins = toNum(ctx.openInterest);
+    const singleTierMaxNotionalUsd =
+      typeof asset.marginTableId === 'number' && singleTierCaps.has(asset.marginTableId)
+        ? (singleTierCaps.get(asset.marginTableId) ?? null)
+        : undefined;
+
     result[asset.name] = {
       coin: asset.name,
       markPrice,
@@ -115,6 +149,7 @@ export function parseMetaAndAssetCtxs(payload: unknown): Record<string, MarketTi
       volume24hUsd: toNum(ctx.dayNtlVlm),
       maxLeverage: toNum(asset.maxLeverage, 20),
       szDecimals: toNum(asset.szDecimals, 2),
+      singleTierMaxNotionalUsd,
     };
   }
   return result;
@@ -316,6 +351,8 @@ export interface HyperliquidAdapterOptions {
   connectTimeoutMs?: number;
   restTimeoutMs?: number;
   metaRefreshIntervalMs?: number;
+  /** Maximum WS silence before expiring executable quotes & pausing live execution (P1-05) */
+  wsStaleTimeoutMs?: number;
   onFatalFallback?: (reason: string) => void;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => WebSocket;
@@ -331,6 +368,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private readonly connectTimeoutMs: number;
   private readonly restTimeoutMs: number;
   private readonly metaRefreshIntervalMs: number;
+  private readonly wsStaleTimeoutMs: number;
   private readonly onFatalFallback?: (reason: string) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly wsFactory: (url: string) => WebSocket;
@@ -351,6 +389,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private metaRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private staleWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private lastValidWsFrameAt = 0;
 
   // Independent cancellation tokens for metadata vs candle snapshots (P1-04)
   private metaGen = 0;
@@ -371,6 +411,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 6500;
     this.restTimeoutMs = options?.restTimeoutMs ?? 6000;
     this.metaRefreshIntervalMs = options?.metaRefreshIntervalMs ?? 5000;
+    this.wsStaleTimeoutMs = options?.wsStaleTimeoutMs ?? 30_000;
     this.onFatalFallback = options?.onFatalFallback;
     this.fetchImpl = options?.fetchImpl ?? ((...args) => globalThis.fetch(...args));
     this.wsFactory = options?.webSocketFactory ?? ((url) => new WebSocket(url));
@@ -447,6 +488,11 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.staleWatchdogTimer !== null) {
+      clearInterval(this.staleWatchdogTimer);
+      this.staleWatchdogTimer = null;
+    }
+    this.lastValidWsFrameAt = 0;
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -462,21 +508,52 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     }
   }
 
-  private async fetchWithTimeout(
+  /**
+   * Keeps the AbortController deadline active through BOTH fetch headers AND
+   * full `res.json()` body consumption so stalled bodies cannot hang past restTimeoutMs (P1-05).
+   */
+  private async fetchJsonWithTimeout(
     body: unknown,
     controller: AbortController,
-  ): Promise<Response> {
+  ): Promise<{ ok: boolean; json: unknown }> {
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       controller.abort();
     }, this.restTimeoutMs);
 
     try {
-      return await this.fetchImpl(this.infoUrl, {
+      const res = await this.fetchImpl(this.infoUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      if (!res.ok || controller.signal.aborted) {
+        return { ok: false, json: null };
+      }
+
+      // Race body consumption against abort signal in case a mock or stream ignores signal after headers
+      const json = await new Promise<unknown>((resolve, reject) => {
+        const onAbort = () => reject(new Error(timedOut ? 'REST body read timed out' : 'REST request aborted'));
+        if (controller.signal.aborted) {
+          onAbort();
+          return;
+        }
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(res.json()).then(
+          (val) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+
+      return { ok: !controller.signal.aborted, json };
     } finally {
       clearTimeout(timer);
     }
@@ -508,9 +585,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.metaAbort = controller;
 
     try {
-      const res = await this.fetchWithTimeout({ type: 'metaAndAssetCtxs' }, controller);
-      if (!res.ok) return false;
-      const json: unknown = await res.json();
+      const { ok, json } = await this.fetchJsonWithTimeout({ type: 'metaAndAssetCtxs' }, controller);
+      if (!ok) return false;
       if (this.disposed || session !== this.sessionId || gen !== this.metaGen || !this.callbacks) {
         return false;
       }
@@ -548,15 +624,14 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     const startTime = endTime - stepMs * 180;
 
     try {
-      const res = await this.fetchWithTimeout(
+      const { ok, json } = await this.fetchJsonWithTimeout(
         {
           type: 'candleSnapshot',
           req: { coin, interval: timeframe, startTime, endTime },
         },
         controller,
       );
-      if (!res.ok) return false;
-      const json: unknown = await res.json();
+      if (!ok) return false;
       if (
         this.disposed ||
         session !== this.sessionId ||
@@ -598,6 +673,11 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.staleWatchdogTimer !== null) {
+      clearInterval(this.staleWatchdogTimer);
+      this.staleWatchdogTimer = null;
+    }
+    this.lastValidWsFrameAt = 0;
 
     const socketId = ++this.socketSeq;
     this.activeSocketId = socketId;
@@ -617,6 +697,10 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       if (this.pingTimer !== null) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
+      }
+      if (this.staleWatchdogTimer !== null) {
+        clearInterval(this.staleWatchdogTimer);
+        this.staleWatchdogTimer = null;
       }
 
       if (this.ws) {
@@ -683,6 +767,22 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           this.sendJson({ method: 'ping' });
         }
       }, 25_000);
+
+      // Watchdog expires stale executable quotes if WS stream goes silent past wsStaleTimeoutMs (P1-05)
+      this.lastValidWsFrameAt = Date.now();
+      if (this.staleWatchdogTimer !== null) clearInterval(this.staleWatchdogTimer);
+      const checkIntervalMs = Math.max(50, Math.min(5_000, Math.floor(this.wsStaleTimeoutMs / 3)));
+      this.staleWatchdogTimer = setInterval(() => {
+        if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId) {
+          return;
+        }
+        const elapsed = Date.now() - this.lastValidWsFrameAt;
+        if (elapsed >= this.wsStaleTimeoutMs) {
+          const reason = `Live WebSocket quote stream silent for ${Math.round(elapsed / 1000)}s — quotes expired`;
+          this.callbacks?.onQuoteExpired?.(reason);
+          terminateSocket(reason);
+        }
+      }, checkIntervalMs);
     };
 
     sock.onmessage = (event: MessageEvent) => {
@@ -691,6 +791,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       }
       const parsed = parseHlWsMessage(event.data);
       if (parsed.kind === 'ignore') return;
+
+      this.lastValidWsFrameAt = Date.now();
 
       // Require fresh valid market-data frames before declaring healthy and resetting retry budget (P1-05)
       if (!receivedValidFrame) {

@@ -281,4 +281,194 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     usePaperStore.getState().consumeLimitSelection(sel!.nonce);
     expect(usePaperStore.getState().pendingLimitSelection).toBeNull();
   });
+
+  it('executes triggered Market TP at observed executable quote with taker fee, never inventing TP liquidity (P1-08)', () => {
+    usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'long',
+      sizeUsd: 1_000,
+      leverage: 5,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      tpPrice: 110,
+    });
+
+    // Mark reaches 111 while executable bestBid is only 108 -> must fill at 108 with taker fee (NOT 110 maker!)
+    usePaperStore.getState().processMarkTick('live', 'SOL', 111, 0, { bestBid: 108, bestAsk: 109 });
+    const s = usePaperStore.getState();
+    expect(s.positions.SOL).toBeUndefined();
+    const fill = s.tradeHistory[0]!;
+    expect(fill.action).toBe('tp');
+    expect(fill.orderType).toBe('market');
+    expect(fill.price).toBe(108);
+    expect(fill.realizedPnl).toBeCloseTo(80, 4);
+    expect(fill.feeUsd).toBeCloseTo((10 * 108 * DEFAULT_EXCHANGE_TAKER_FEE_BPS) / 10_000, 6);
+  });
+
+  it('reconciles stale L2 book against newer BBO, respects explicit 0 liquidity, and preserves exact lots (P1-14, P2-02)', () => {
+    // Stale L2 book (t=1000) has ask at 100; newer BBO (t=2000) moved market to 109 / 110 with 4 coins available
+    const res = usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 120,
+      sizeUsd: 1_000, // 8.3333 coins @ 120 at szDecimals=4
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 109,
+      executableAsk: 110,
+      executableBidSize: 4,
+      executableAskSize: 4,
+      quoteTimestamp: 2000,
+      bookTimestamp: 1000,
+      oppositeBookLevels: [{ price: 100, size: 50 }],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.message).toContain('residual resting');
+
+    const s = usePaperStore.getState();
+    // MUST fill at newer BBO ask 110 (NOT stale L2 100!) for 4 coins, and rest exact 4.3333 coins (NOT 4.3332!)
+    expect(s.positions.SOL?.entryPrice).toBe(110);
+    expect(s.positions.SOL?.sizeCoins).toBe(4);
+    expect(s.openOrders).toHaveLength(1);
+    expect(s.openOrders[0]?.sizeCoins).toBe(4.3333);
+
+    // Explicit 0 askSize on resting quote matching MUST fill 0 coins!
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 109, 110, 10, 0);
+    expect(usePaperStore.getState().openOrders).toHaveLength(1);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(4.3333);
+  });
+
+  it('derives marketable-limit message strictly from committed residual orders (P1-14)', () => {
+    // Low cash: enough for partial fill at 100 (4 coins @ 1x = $400 + fee) but NOT enough to rest residual at 120 ($520 margin)
+    usePaperStore.setState((prev) => ({
+      ...prev,
+      cashBalance: 450,
+      accounts: {
+        ...prev.accounts,
+        live: { ...prev.accounts.live, cashBalance: 450 },
+      },
+    }));
+
+    const res = usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 120,
+      sizeUsd: 1_000,
+      leverage: 1,
+      maxLeverage: 20,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 99,
+      executableAsk: 100,
+      executableAskSize: 4,
+      quoteTimestamp: 2000,
+      bookTimestamp: 1000,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(usePaperStore.getState().openOrders).toHaveLength(0);
+    expect(res.message).not.toContain('residual resting');
+  });
+
+  it('enforces single-tier notional limit for larger accounts (P1-07/P2)', () => {
+    usePaperStore.setState((prev) => ({
+      ...prev,
+      cashBalance: 1_000_000,
+      accounts: {
+        ...prev.accounts,
+        live: { ...prev.accounts.live, cashBalance: 1_000_000 },
+      },
+    }));
+
+    // ARB single-tier upper bound is $3,000,000 -> attempting $4,000,000 notional must be rejected
+    const res = usePaperStore.getState().placeMarketOrder({
+      coin: 'ARB',
+      side: 'long',
+      sizeUsd: 4_000_000,
+      leverage: 10,
+      maxLeverage: 10,
+      szDecimals: 1,
+      singleTierMaxNotionalUsd: 3_000_000,
+      executionPrice: 100,
+      builderFeeBps: 0,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('single-tier limit');
+  });
+
+  it('sorts buys and sells independently so opposite-side orders never break price priority (P2-08)', () => {
+    // Place Buy #1 @ 100 (seq 1), Sell #2 @ 90 (seq 2), Buy #3 @ 110 (seq 3)
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 1_000, // 10 coins
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 0,
+      executableBid: 115,
+      executableAsk: 120,
+    });
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'short',
+      limitPrice: 130,
+      sizeUsd: 1_300,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 0,
+      executableBid: 115,
+      executableAsk: 120,
+    });
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 110,
+      sizeUsd: 1_100, // 10 coins
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 0,
+      executableBid: 115,
+      executableAsk: 120,
+    });
+
+    const buy100Id = usePaperStore.getState().openOrders[0]!.id;
+    const buy110Id = usePaperStore.getState().openOrders[2]!.id;
+
+    // 1 coin available on ask at 99 -> MUST fill 1 coin of the HIGHER 110 bid (leaving 100 bid untouched at 10 coins)!
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 98, 99, 0, 1);
+
+    const remaining100 = usePaperStore.getState().openOrders.find((o) => o.id === buy100Id);
+    const remaining110 = usePaperStore.getState().openOrders.find((o) => o.id === buy110Id);
+    expect(remaining100?.sizeCoins).toBe(10);
+    expect(remaining110?.sizeCoins).toBe(9);
+    expect(usePaperStore.getState().positions.SOL?.entryPrice).toBe(110);
+  });
+
+  it('matches 100% crossing limit sizing cleanly in execution at 40x (P2-05)', () => {
+    // 10,000 cash, 40x leverage, crossing limit @ 100 -> solved at 4.5 bps taker fee must execute without rejection
+    const maxNotional = Math.floor((10_000 / (1 / 40 + DEFAULT_EXCHANGE_TAKER_FEE_BPS / 10_000)) * 100) / 100;
+    const res = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: maxNotional,
+      leverage: 40,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 99.9,
+      executableAsk: 100,
+    });
+    expect(res.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC).toBeDefined();
+  });
 });

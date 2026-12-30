@@ -7,6 +7,8 @@ export type OrderType = 'market' | 'limit';
 export const DEFAULT_EXCHANGE_TAKER_FEE_BPS = 4.5;
 /** Hyperliquid published Tier-0 perpetual maker fee in bps (0.015%) */
 export const DEFAULT_EXCHANGE_MAKER_FEE_BPS = 1.5;
+/** Conservative fallback single-tier notional limit when an exchange margin table is unavailable */
+export const DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD = 3_000_000;
 
 export interface FeeBreakdown {
   exchangeFee: number;
@@ -25,8 +27,12 @@ export interface OrderPreviewInput {
   maxLeverage?: number;
   szDecimals?: number;
   executionPrice: number;
+  /** Executable quotes for unified limit marketability classification (P2-05) */
+  executableBid?: number;
+  executableAsk?: number;
   builderFeeBps: number;
   availableEquity: number;
+  singleTierMaxNotionalUsd?: number | null;
   existingPosition?: {
     side: Side;
     sizeCoins: number;
@@ -44,7 +50,9 @@ export interface OrderPreview {
   estLiquidationPrice: number;
   fees: FeeBreakdown;
   totalCost: number;
+  isMarketableLimit: boolean;
   isReducingOnly: boolean;
+  exceedsSingleTierLimit: boolean;
   canAfford: boolean;
 }
 
@@ -59,11 +67,11 @@ export interface IsolatedCloseSettlement {
   returnedToCash: number;
 }
 
-function isFinitePositive(n: number): boolean {
+function isFinitePositive(n: number | undefined | null): n is number {
   return typeof n === 'number' && Number.isFinite(n) && n > 0;
 }
 
-function isFiniteNonNegative(n: number): boolean {
+function isFiniteNonNegative(n: number | undefined | null): n is number {
   return typeof n === 'number' && Number.isFinite(n) && n >= 0;
 }
 
@@ -84,19 +92,96 @@ export function calcMaintenanceMarginRate(maxLeverage: number): number {
   return 1 / (2 * maxLeverage);
 }
 
+function lotFactor(szDecimals = 4): number {
+  const decimals = Number.isFinite(szDecimals) ? Math.min(Math.max(Math.floor(szDecimals), 0), 8) : 4;
+  return Math.pow(10, decimals);
+}
+
+/**
+ * Converts coin quantity into integer lots (truncating down to valid lot boundary) (P2-02).
+ */
+export function toLots(sizeCoins: number, szDecimals = 4): number {
+  if (!isFinitePositive(sizeCoins)) return 0;
+  const factor = lotFactor(szDecimals);
+  return Math.floor(sizeCoins * factor + 1e-9);
+}
+
+/**
+ * Converts integer lots back to exact decimal coin quantity (P2-02).
+ */
+export function fromLots(lots: number, szDecimals = 4): number {
+  if (!Number.isFinite(lots) || lots <= 0) return 0;
+  const factor = lotFactor(szDecimals);
+  return Math.round(lots) / factor;
+}
+
+/**
+ * Exact lot-preserving subtraction (e.g. 8.3333 - 4 = 4.3333 at szDecimals=4, never 4.3332) (P2-02).
+ */
+export function subtractSizeCoins(a: number, b: number, szDecimals = 4): number {
+  if (!isFinitePositive(a)) return 0;
+  if (!isFinitePositive(b)) return quantizeSize(a, szDecimals);
+  const factor = lotFactor(szDecimals);
+  const lotsA = Math.round(a * factor);
+  const lotsB = Math.round(b * factor);
+  return fromLots(Math.max(0, lotsA - lotsB), szDecimals);
+}
+
+/**
+ * Exact lot-preserving addition (P2-02).
+ */
+export function addSizeCoins(a: number, b: number, szDecimals = 4): number {
+  const factor = lotFactor(szDecimals);
+  const lotsA = isFinitePositive(a) ? Math.round(a * factor) : 0;
+  const lotsB = isFinitePositive(b) ? Math.round(b * factor) : 0;
+  return fromLots(lotsA + lotsB, szDecimals);
+}
+
 /**
  * Quantizes coin size down to the instrument's `szDecimals` lot precision.
  */
 export function quantizeSize(sizeCoins: number, szDecimals = 4): number {
   if (!isFinitePositive(sizeCoins)) return 0;
-  const decimals = Number.isFinite(szDecimals) ? Math.min(Math.max(Math.floor(szDecimals), 0), 8) : 4;
-  const factor = Math.pow(10, decimals);
-  return Math.floor(sizeCoins * factor + 1e-12) / factor;
+  return fromLots(toLots(sizeCoins, szDecimals), szDecimals);
 }
 
 /**
- * Derives Hyperliquid-aligned display/tick decimals (up to 5 significant figures
- * and capped at `6 - szDecimals` decimal places for perps).
+ * Hyperliquid execution tick precision (strictly <= 5 significant figures AND <= 6 - szDecimals) (P2-02).
+ * Example: BTC @ 49,805 (szDecimals=5) -> magnitude 4 -> 4-4 = 0 decimals (integer tick 1).
+ * Example: ETH @ 3,412.4 (szDecimals=4) -> magnitude 3 -> 4-3 = 1 decimal (tick 0.1).
+ * Example: DOGE @ 0.14825 (szDecimals=0) -> magnitude -1 -> 5 decimals (tick 0.00001).
+ * Example: DOGE @ 0.04669 (szDecimals=0) -> magnitude -2 -> 6 decimals (tick 0.000001).
+ */
+export function getExecutionPricePrecision(price: number, szDecimals?: number): number {
+  if (!isFinitePositive(price)) return 2;
+  const maxDecimals =
+    szDecimals !== undefined && Number.isFinite(szDecimals)
+      ? Math.max(0, 6 - Math.min(Math.max(Math.floor(szDecimals), 0), 6))
+      : 6;
+
+  const magnitude = Math.floor(Math.log10(price));
+  const sigFigDecimals = Math.max(0, 4 - magnitude);
+  return Math.min(sigFigDecimals, maxDecimals);
+}
+
+export function getExecutionTickSize(price: number, szDecimals?: number): number {
+  if (!isFinitePositive(price)) return 0.01;
+  return Math.pow(10, -getExecutionPricePrecision(price, szDecimals));
+}
+
+/**
+ * Quantizes limit and trigger prices to a valid Hyperliquid 5-sig-fig execution tick (P2-02).
+ */
+export function quantizePrice(price: number, szDecimals?: number): number {
+  if (!isFinitePositive(price)) return 0;
+  const decimals = getExecutionPricePrecision(price, szDecimals);
+  const factor = Math.pow(10, decimals);
+  return Math.round(price * factor) / factor;
+}
+
+/**
+ * Display precision for mark/mid prices and chart axis (permits 0.5 mid display on >=1000 assets
+ * when maxDecimals allows, while preserving full low-price precision on DOGE/ARB).
  */
 export function getPricePrecision(price: number, szDecimals?: number): number {
   if (!isFinitePositive(price)) return 2;
@@ -106,9 +191,7 @@ export function getPricePrecision(price: number, szDecimals?: number): number {
       : 6;
 
   if (price >= 1_000) return Math.min(1, maxDecimals);
-  const magnitude = Math.floor(Math.log10(price));
-  const sigFigDecimals = Math.max(0, 4 - magnitude);
-  return Math.min(sigFigDecimals, maxDecimals);
+  return getExecutionPricePrecision(price, szDecimals);
 }
 
 export function getPriceTickSize(price: number, szDecimals?: number): number {
@@ -117,11 +200,21 @@ export function getPriceTickSize(price: number, szDecimals?: number): number {
   return Math.pow(10, -decimals);
 }
 
-export function quantizePrice(price: number, szDecimals?: number): number {
-  if (!isFinitePositive(price)) return 0;
-  const decimals = getPricePrecision(price, szDecimals);
-  const factor = Math.pow(10, decimals);
-  return Math.round(price * factor) / factor;
+/**
+ * Single source of truth for whether a limit order immediately crosses the spread
+ * (used identically by 100% sizing, OrderTicket preview, and paperStore execution) (P2-05).
+ */
+export function isLimitOrderMarketable(
+  side: Side,
+  limitPrice: number,
+  executableBid?: number,
+  executableAsk?: number,
+): boolean {
+  if (!isFinitePositive(limitPrice)) return false;
+  if (side === 'long') {
+    return isFinitePositive(executableAsk) && limitPrice >= executableAsk;
+  }
+  return isFinitePositive(executableBid) && limitPrice <= executableBid;
 }
 
 export function calcNotional(sizeCoins: number, price: number): number {
@@ -141,13 +234,7 @@ export function calcInitialMargin(notionalUsd: number, leverage: number): number
  *
  *   l = 1 / (2 * maxLeverage)
  *   sideSign = +1 (long) | -1 (short)
- *   marginAvailable = isolatedMargin - entryPrice * sizeCoins * l
- *   liqPrice = entryPrice - sideSign * (marginAvailable / sizeCoins) / (1 - l * sideSign)
- *            = (entryPrice - sideSign * (isolatedMargin / sizeCoins)) / (1 - l * sideSign)
- *
- * Example (entry 100, 10x isolated, 40x-max asset -> l = 0.0125):
- *   Long:  (100 - 10) / (1 - 0.0125) = 90 / 0.9875 = 91.1392405...
- *   Short: (100 + 10) / (1 + 0.0125) = 110 / 1.0125 = 108.6419753...
+ *   liqPrice = (entryPrice - sideSign * (isolatedMargin / sizeCoins)) / (1 - l * sideSign)
  */
 export function calcIsolatedLiquidationPrice(params: {
   side: Side;
@@ -177,9 +264,6 @@ export function calcIsolatedLiquidationPrice(params: {
   return Math.max(0, rawLiq);
 }
 
-/**
- * Convenience wrapper for fresh position liquidation estimate from leverage + asset maxLeverage.
- */
 export function calcLiquidationPrice(
   side: Side,
   entryPrice: number,
@@ -257,14 +341,6 @@ export function calcFeeBreakdown(
   };
 }
 
-/**
- * Unified isolated settlement rule shared by manual close, partial reduce,
- * opposite-side flip, reverse, TP, SL, and liquidation:
- *
- * Under isolated margin, losses + exit fees on the closed slice are bounded
- * by that slice's isolated collateral (`marginReleased`), so closing a gapped
- * isolated position can never debit unrelated free cash.
- */
 export function settleIsolatedClose(params: {
   side: Side;
   closedSizeCoins: number;
@@ -288,9 +364,6 @@ export function settleIsolatedClose(params: {
   };
 }
 
-/**
- * Validates TP/SL bracket prices strictly against position direction & effective entry.
- */
 export function validateBracketPrices(
   side: Side,
   effectiveEntry: number,
@@ -328,11 +401,6 @@ export function validateBracketPrices(
   return { valid: true };
 }
 
-/**
- * Exact solver for maximum affordable order size (in USD and coins) given
- * available equity, leverage, fee bps, and instrument `szDecimals`.
- * Guarantees clicking 100% produces an order that passes preflight even at 40x/50x.
- */
 export function solveMaxAffordableOrder(params: {
   availableEquity: number;
   leverage: number;
@@ -340,8 +408,17 @@ export function solveMaxAffordableOrder(params: {
   exchangeFeeBps: number;
   builderFeeBps: number;
   szDecimals: number;
+  maxNotionalCapUsd?: number | null;
 }): { sizeCoins: number; notionalUsd: number } {
-  const { availableEquity, leverage, executionPrice, exchangeFeeBps, builderFeeBps, szDecimals } = params;
+  const {
+    availableEquity,
+    leverage,
+    executionPrice,
+    exchangeFeeBps,
+    builderFeeBps,
+    szDecimals,
+    maxNotionalCapUsd,
+  } = params;
   if (!isFinitePositive(availableEquity) || !isFinitePositive(leverage) || !isFinitePositive(executionPrice)) {
     return { sizeCoins: 0, notionalUsd: 0 };
   }
@@ -353,8 +430,10 @@ export function solveMaxAffordableOrder(params: {
     return { sizeCoins: 0, notionalUsd: 0 };
   }
 
-  // Slight epsilon safety margin (1e-6) against IEEE-754 rounding
-  const rawMaxNotional = (availableEquity / costPerDollarNotional) * (1 - 1e-6);
+  let rawMaxNotional = (availableEquity / costPerDollarNotional) * (1 - 1e-6);
+  if (isFinitePositive(maxNotionalCapUsd)) {
+    rawMaxNotional = Math.min(rawMaxNotional, maxNotionalCapUsd);
+  }
   const rawCoins = rawMaxNotional / executionPrice;
   const sizeCoins = quantizeSize(rawCoins, szDecimals);
   const notionalUsd = sizeCoins * executionPrice;
@@ -365,40 +444,62 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const maxLeverage = isFinitePositive(input.maxLeverage ?? 40) ? (input.maxLeverage ?? 40) : 40;
   const leverage = clampLeverage(input.leverage, maxLeverage);
   const szDecimals = input.szDecimals ?? 4;
-  const entryPrice = isFinitePositive(input.executionPrice) ? input.executionPrice : 0;
+
+  const rawExec = isFinitePositive(input.executionPrice) ? input.executionPrice : 0;
+  const quantizedLimit = input.orderType === 'limit' ? quantizePrice(rawExec, szDecimals) : rawExec;
+  const isMarketableLimit =
+    input.orderType === 'limit' &&
+    isLimitOrderMarketable(input.side, quantizedLimit, input.executableBid, input.executableAsk);
+
+  // Unified fee & reference price across preview, 100% solver, and execution (P2-05)
+  const effectivePrice = isMarketableLimit
+    ? (input.side === 'long' ? (input.executableAsk ?? quantizedLimit) : (input.executableBid ?? quantizedLimit))
+    : quantizedLimit;
+
   const rawSizeUsd = isFinitePositive(input.sizeUsd) ? input.sizeUsd : 0;
-  const sizeCoins = entryPrice > 0 ? quantizeSize(rawSizeUsd / entryPrice, szDecimals) : 0;
-  const notionalUsd = sizeCoins * entryPrice;
+  // For limit orders, requested coins derive from limitPrice just like placeLimitOrder
+  const coinRefPrice = input.orderType === 'limit' ? quantizedLimit : effectivePrice;
+  const sizeCoins = coinRefPrice > 0 ? quantizeSize(rawSizeUsd / coinRefPrice, szDecimals) : 0;
+  const notionalUsd = sizeCoins * effectivePrice;
 
   const exchangeBps =
-    input.orderType === 'limit' ? DEFAULT_EXCHANGE_MAKER_FEE_BPS : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
+    input.orderType === 'limit' && !isMarketableLimit
+      ? DEFAULT_EXCHANGE_MAKER_FEE_BPS
+      : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
   const fees = calcFeeBreakdown(notionalUsd, exchangeBps, input.builderFeeBps);
   const available = isFiniteNonNegative(input.availableEquity) ? input.availableEquity : 0;
-
   const existing = input.existingPosition ?? null;
 
-  // Position-aware preflight for market orders (and resting limits always reserve full margin)
-  if (input.orderType === 'market' && existing && existing.side !== input.side && sizeCoins > 0) {
+  // Check single-tier notional cap (P1-07/P2)
+  const tierCap =
+    input.singleTierMaxNotionalUsd === null
+      ? Infinity
+      : isFinitePositive(input.singleTierMaxNotionalUsd)
+        ? input.singleTierMaxNotionalUsd
+        : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
+
+  const isImmediateExecution = input.orderType === 'market' || isMarketableLimit;
+
+  if (isImmediateExecution && existing && existing.side !== input.side && sizeCoins > 0) {
     const closeCoins = Math.min(existing.sizeCoins, sizeCoins);
-    const flipCoins = Math.max(0, sizeCoins - closeCoins);
+    const flipCoins = subtractSizeCoins(sizeCoins, closeCoins, szDecimals);
     const closeRatio = closeCoins / existing.sizeCoins;
     const releasedMargin = existing.margin * closeRatio;
     const settlement = settleIsolatedClose({
       side: existing.side,
       closedSizeCoins: closeCoins,
       entryPrice: existing.entryPrice,
-      exitPrice: entryPrice,
+      exitPrice: effectivePrice,
       marginReleased: releasedMargin,
       exchangeFeeBps: exchangeBps,
       builderFeeBps: input.builderFeeBps,
     });
 
-    if (flipCoins <= 1e-12) {
-      // Pure risk-reducing order: requires zero fresh free cash!
-      const remainingCoins = Math.max(0, existing.sizeCoins - closeCoins);
+    if (flipCoins <= 0) {
+      const remainingCoins = subtractSizeCoins(existing.sizeCoins, closeCoins, szDecimals);
       const remainingMargin = Math.max(0, existing.margin - releasedMargin);
       const estLiq =
-        remainingCoins > 1e-12
+        remainingCoins > 0
           ? calcIsolatedLiquidationPrice({
               side: existing.side,
               entryPrice: existing.entryPrice,
@@ -408,53 +509,63 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
             })
           : 0;
       return {
-        entryPrice,
+        entryPrice: effectivePrice,
         sizeCoins,
         notionalUsd,
         marginRequired: 0,
         estLiquidationPrice: estLiq,
         fees,
         totalCost: 0,
+        isMarketableLimit,
         isReducingOnly: true,
-        canAfford: notionalUsd >= 1 && entryPrice > 0,
+        exceedsSingleTierLimit: false,
+        canAfford: notionalUsd >= 1 && effectivePrice > 0,
       };
     }
 
-    // Flipping into opposite side: check post-close cash against flip leg
-    const flipNotional = flipCoins * entryPrice;
+    const flipNotional = flipCoins * effectivePrice;
+    const exceedsTier = flipNotional > tierCap + 1e-6;
     const flipMargin = calcInitialMargin(flipNotional, leverage);
     const flipFees = calcFeeBreakdown(flipNotional, exchangeBps, input.builderFeeBps);
     const postCloseCash = available + settlement.returnedToCash;
     const estLiq = calcIsolatedLiquidationPrice({
       side: input.side,
-      entryPrice,
+      entryPrice: effectivePrice,
       sizeCoins: flipCoins,
       isolatedMargin: flipMargin,
       maxLeverage,
     });
     return {
-      entryPrice,
+      entryPrice: effectivePrice,
       sizeCoins,
       notionalUsd,
       marginRequired: flipMargin,
       estLiquidationPrice: estLiq,
       fees,
       totalCost: flipMargin + flipFees.totalFee,
+      isMarketableLimit,
       isReducingOnly: false,
+      exceedsSingleTierLimit: exceedsTier,
       canAfford:
+        !exceedsTier &&
         notionalUsd >= 1 &&
-        entryPrice > 0 &&
+        effectivePrice > 0 &&
         flipMargin + flipFees.totalFee <= postCloseCash + 1e-6,
     };
   }
 
+  const sameSideExistingNotional =
+    existing && existing.side === input.side ? existing.sizeCoins * effectivePrice : 0;
+  const projectedNotional = sameSideExistingNotional + notionalUsd;
+  const exceedsTier = projectedNotional > tierCap + 1e-6;
+
   const marginRequired = calcInitialMargin(notionalUsd, leverage);
   const totalCost = marginRequired + fees.totalFee;
   const estLiquidationPrice =
-    sizeCoins > 0 && entryPrice > 0
+    sizeCoins > 0 && effectivePrice > 0
       ? calcIsolatedLiquidationPrice({
           side: input.side,
-          entryPrice,
+          entryPrice: effectivePrice,
           sizeCoins,
           isolatedMargin: marginRequired,
           maxLeverage,
@@ -462,15 +573,17 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
       : 0;
 
   return {
-    entryPrice,
+    entryPrice: effectivePrice,
     sizeCoins,
     notionalUsd,
     marginRequired,
     estLiquidationPrice,
     fees,
     totalCost,
+    isMarketableLimit,
     isReducingOnly: false,
-    canAfford: notionalUsd >= 1 && entryPrice > 0 && totalCost <= available + 1e-6,
+    exceedsSingleTierLimit: exceedsTier,
+    canAfford: !exceedsTier && notionalUsd >= 1 && effectivePrice > 0 && totalCost <= available + 1e-6,
   };
 }
 

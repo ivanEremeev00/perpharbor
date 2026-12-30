@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addSizeCoins,
   calcFeeBreakdown,
   calcInitialMargin,
   calcIsolatedLiquidationPrice,
@@ -17,12 +18,16 @@ import {
   formatPct,
   formatPrice,
   formatUsd,
+  getExecutionPricePrecision,
+  getExecutionTickSize,
   getPricePrecision,
   getPriceTickSize,
+  isLimitOrderMarketable,
   quantizePrice,
   quantizeSize,
   settleIsolatedClose,
   solveMaxAffordableOrder,
+  subtractSizeCoins,
   validateBracketPrices,
 } from '../engine/perpMath';
 
@@ -96,9 +101,49 @@ describe('perpMath (P1-07, P1-08, P1-15, P2-01, P2-02, P2-05, P2-06)', () => {
     expect(quantizePrice(0.1512349, 0)).toBeCloseTo(0.15123, 6);
     expect(quantizeSize(123.789, 0)).toBe(123);
 
-    // BTC near 50,000 (szDecimals = 5 -> maxDecimals = 1)
+    // BTC near 50,000: display precision keeps 1 decimal (49,750.5),
+    // while 5-sig-fig execution tick is integer 1 (49,805.4 -> 49,805) (P2-02)
     expect(getPricePrecision(49750.5, 5)).toBe(1);
+    expect(getExecutionPricePrecision(49805.4, 5)).toBe(0);
+    expect(getExecutionTickSize(49805.4, 5)).toBe(1);
+    expect(quantizePrice(49805.4, 5)).toBe(49805);
     expect(quantizeSize(0.0502349, 5)).toBe(0.05023);
+
+    // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333, never 4.3332) (P2-02)
+    expect(subtractSizeCoins(8.3333, 4, 4)).toBe(4.3333);
+    expect(addSizeCoins(4, 4.3333, 4)).toBe(8.3333);
+  });
+
+  it('uses unified marketability across crossing limit preview and 100% sizing (P2-05)', () => {
+    expect(isLimitOrderMarketable('long', 100, 99.5, 100)).toBe(true);
+    expect(isLimitOrderMarketable('long', 99.5, 99.5, 100)).toBe(false);
+    expect(isLimitOrderMarketable('short', 99.5, 99.5, 100)).toBe(true);
+
+    // 100% crossing buy limit @ 100 with 40x leverage and 0 builder fee MUST use 4.5 bps taker fee
+    const solved = solveMaxAffordableOrder({
+      availableEquity: 10_000,
+      leverage: 40,
+      executionPrice: 100,
+      exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+      builderFeeBps: 0,
+      szDecimals: 4,
+    });
+    const preview = calcOrderPreview({
+      side: 'long',
+      orderType: 'limit',
+      sizeUsd: solved.notionalUsd,
+      leverage: 40,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 100,
+      executableBid: 99.9,
+      executableAsk: 100,
+      builderFeeBps: 0,
+      availableEquity: 10_000,
+    });
+    expect(preview.isMarketableLimit).toBe(true);
+    expect(preview.fees.exchangeBps).toBe(DEFAULT_EXCHANGE_TAKER_FEE_BPS);
+    expect(preview.canAfford).toBe(true);
   });
 
   it('solves exact 100% affordable order at 40x/50x and allows low-cash risk reductions (P2-05)', () => {
