@@ -35,20 +35,45 @@ function normalizeCandles(bars: readonly CandleBar[]): CandleBar[] {
     : deduped;
 }
 
+export interface WsCandleRecord {
+  bar: CandleBar;
+  receivedAt: number;
+}
+
 /**
- * Merges a REST candle snapshot with already-buffered live WS bars (P2-07):
- * - Preserves all historical bars from `snapshotBars`
- * - Preserves any newer live WS bars (`time > snapshotMaxTime`) and keeps the newer
- *   live WS bar at the overlap bucket (`time === snapshotMaxTime`) so late REST
- *   responses never clobber fresh WS ticks.
+ * Monotonic quote reconciliation (P1-14):
+ * An older L2 snapshot (e.g. t=1000) arriving after a newer BBO (t=2000) must NEVER
+ * overwrite the newer quote price/size/timestamp.
+ */
+export function mergeMonotonicTopQuote(
+  existing: TopQuote | null | undefined,
+  incoming: TopQuote,
+): TopQuote {
+  if (existing && existing.coin === incoming.coin && incoming.timestamp < existing.timestamp) {
+    return existing;
+  }
+  return incoming;
+}
+
+/**
+ * Merges a REST candle snapshot with live WS bars (P2-07):
+ * - Allows a fresh REST snapshot on market revisit to update an older cached REST bar
+ *   (e.g. bucket 3600 close 103 -> 106 when no WS bar arrived for that bucket).
+ * - Preserves any live WS bar received while/after the current snapshot request started
+ *   (`receivedAt >= snapshotRequestedAt`) or strictly newer than `snapshotMaxTime`.
  */
 export function mergeCandleSnapshotWithLive(
-  existingBars: readonly CandleBar[],
   snapshotBars: readonly CandleBar[],
+  wsBars: Record<number, WsCandleRecord> | readonly CandleBar[],
+  snapshotRequestedAt = 0,
 ): CandleBar[] {
   const normalizedSnap = normalizeCandles(snapshotBars);
-  if (existingBars.length === 0) return normalizedSnap;
-  if (normalizedSnap.length === 0) return normalizeCandles(existingBars);
+  const wsList: WsCandleRecord[] = Array.isArray(wsBars)
+    ? wsBars.map((bar) => ({ bar, receivedAt: snapshotRequestedAt }))
+    : Object.values(wsBars);
+
+  if (wsList.length === 0) return normalizedSnap;
+  if (normalizedSnap.length === 0) return normalizeCandles(wsList.map((r) => r.bar));
 
   const snapshotMaxTime = normalizedSnap[normalizedSnap.length - 1]!.time;
   const byTime = new Map<number, CandleBar>();
@@ -56,9 +81,11 @@ export function mergeCandleSnapshotWithLive(
   for (const bar of normalizedSnap) {
     byTime.set(bar.time, bar);
   }
-  for (const liveBar of existingBars) {
-    if (liveBar.time >= snapshotMaxTime) {
-      byTime.set(liveBar.time, liveBar);
+  for (const rec of wsList) {
+    if (rec.bar.time > snapshotMaxTime || rec.receivedAt >= snapshotRequestedAt) {
+      if (rec.bar.time >= snapshotMaxTime) {
+        byTime.set(rec.bar.time, rec.bar);
+      }
     }
   }
 
@@ -93,9 +120,14 @@ export interface MarketState {
   markets: Record<string, MarketTicker>;
   orderBook: OrderBookSnapshot | null;
   topQuote: TopQuote | null;
+  /** Latest monotonically-reconciled executable quote per coin (active + off-screen positions) (P1-05, P1-08, P1-14) */
+  quotesByCoin: Record<string, TopQuote>;
   trades: TradeTick[];
   /** Bounded ordered per-feed/symbol/timeframe candle history buffer (P2-07) */
   candleBuffers: Record<string, CandleBar[]>;
+  /** Strictly WS-originated candle bars with receipt timestamps for revisit merge (P2-07) */
+  wsCandlesByKey: Record<string, Record<number, WsCandleRecord>>;
+  snapshotRequestedAtByKey: Record<string, number>;
   candles: CandleBar[];
   latestCandle: CandleBar | null;
   candleVersion: number;
@@ -121,11 +153,18 @@ const controller = new MarketFeedController({
       markets: {},
       orderBook: null,
       topQuote: null,
+      quotesByCoin: {},
       trades: [],
       candles: [],
       latestCandle: null,
     });
   },
+});
+
+// Keep live adapter subscribed to BBO for any off-screen coins with open positions (P1-08)
+usePaperStore.subscribe((state) => {
+  const watched = Object.keys(state.accounts.live.positions);
+  controller.setWatchedCoins(watched);
 });
 
 export const useMarketStore = create<MarketState>((set, get) => ({
@@ -138,8 +177,11 @@ export const useMarketStore = create<MarketState>((set, get) => ({
   markets: {},
   orderBook: null,
   topQuote: null,
+  quotesByCoin: {},
   trades: [],
   candleBuffers: {},
+  wsCandlesByKey: {},
+  snapshotRequestedAtByKey: {},
   candles: [],
   latestCandle: null,
   candleVersion: 0,
@@ -155,7 +197,8 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     paper.setActiveFeed(targetMode);
     paper.setLiveExecutionPaused(targetMode === 'live');
 
-    set({
+    const reqKey = bufferKey(targetMode, activeCoin, activeTimeframe);
+    set((s) => ({
       feedSession: nextSession,
       feedMode: targetMode,
       effectiveFeed: targetMode,
@@ -165,11 +208,14 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       markets: {},
       orderBook: null,
       topQuote: null,
+      quotesByCoin: {},
       trades: [],
       candles: [],
       latestCandle: null,
-    });
+      snapshotRequestedAtByKey: { ...s.snapshotRequestedAtByKey, [reqKey]: Date.now() },
+    }));
 
+    controller.setWatchedCoins(Object.keys(paper.accounts.live.positions));
     controller.start(targetMode, activeCoin, activeTimeframe, {
       onStatus: (status, reason) => {
         if (get().feedSession !== nextSession) return;
@@ -203,6 +249,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
             statusReason: reason,
             topQuote: null,
             orderBook: null,
+            quotesByCoin: {},
             markets: clearedMarkets,
           };
         });
@@ -211,7 +258,23 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       onMarkets: (incoming, replace = false) => {
         if (get().feedSession !== nextSession) return;
         const cur = get();
-        const nextMarkets = replace ? { ...incoming } : { ...cur.markets, ...incoming };
+        let nextMarkets: Record<string, MarketTicker>;
+        if (replace) {
+          nextMarkets = { ...incoming };
+        } else {
+          // Preserve observed executable quotes & lastPrice across periodic REST metadata refreshes (P1-08)
+          nextMarkets = { ...cur.markets };
+          for (const [coin, fresh] of Object.entries(incoming)) {
+            const prev = cur.markets[coin];
+            const liveQuote = cur.quotesByCoin[coin];
+            nextMarkets[coin] = {
+              ...fresh,
+              bestBid: liveQuote?.bestBid || prev?.bestBid || fresh.bestBid,
+              bestAsk: liveQuote?.bestAsk || prev?.bestAsk || fresh.bestAsk,
+              lastPrice: prev?.lastPrice || fresh.lastPrice,
+            };
+          }
+        }
 
         // If current activeCoin is unsupported in the replaced market universe, auto-switch (P1-02)
         let nextCoin = cur.activeCoin;
@@ -222,18 +285,19 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         }
 
         if (coinChanged) {
-          const cached =
-            cur.candleBuffers[bufferKey(cur.effectiveFeed, nextCoin, cur.activeTimeframe)] ?? [];
-          set({
+          const nextKey = bufferKey(cur.effectiveFeed, nextCoin, cur.activeTimeframe);
+          const cached = cur.candleBuffers[nextKey] ?? [];
+          set((s) => ({
             markets: nextMarkets,
             activeCoin: nextCoin,
             orderBook: null,
-            topQuote: null,
+            topQuote: s.quotesByCoin[nextCoin] ?? null,
             trades: [],
             candles: cached,
             latestCandle: cached[cached.length - 1] ?? null,
             candleVersion: cur.candleVersion + 1,
-          });
+            snapshotRequestedAtByKey: { ...s.snapshotRequestedAtByKey, [nextKey]: Date.now() },
+          }));
           controller.subscribeMarket(nextCoin, cur.activeTimeframe);
         } else {
           set({ markets: nextMarkets });
@@ -265,22 +329,21 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         });
 
         // Mark-driven liquidations and TP/SL evaluation across ALL held coins independent of active tab (P1-06)
+        // Strictly pass ONLY real observed executable quotes (0 when unobserved — NEVER substitute markPx!) (P1-08)
         const paper = usePaperStore.getState();
         const ledger = paper.accounts[feed];
         const builderFeeBps = useBrandStore.getState().builderFeeBps;
+        const quotesMap = get().quotesByCoin;
         const marketsNow = get().markets;
-        const activeQuote = get().topQuote;
 
         for (const coin of Object.keys(ledger.positions)) {
           const markPx = marks[coin];
           if (markPx !== undefined && markPx > 0) {
-            const quoteForCoin =
-              activeQuote && activeQuote.coin === coin
-                ? { bestBid: activeQuote.bestBid, bestAsk: activeQuote.bestAsk }
-                : {
-                    bestBid: marketsNow[coin]?.bestBid || markPx,
-                    bestAsk: marketsNow[coin]?.bestAsk || markPx,
-                  };
+            const observed = quotesMap[coin];
+            const quoteForCoin = {
+              bestBid: observed?.bestBid || marketsNow[coin]?.bestBid || 0,
+              bestAsk: observed?.bestAsk || marketsNow[coin]?.bestAsk || 0,
+            };
             paper.processMarkTick(feed, coin, markPx, builderFeeBps, quoteForCoin);
           }
         }
@@ -306,8 +369,19 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       onTopQuote: (quote) => {
         if (get().feedSession !== nextSession) return;
         const state = get();
-        // Reject quote for wrong symbol (P1-02)
-        if (quote.coin !== state.activeCoin) return;
+        const paper = usePaperStore.getState();
+        const feed = state.effectiveFeed;
+        const hasPositionOrOrder =
+          Boolean(paper.accounts[feed].positions[quote.coin]) ||
+          paper.accounts[feed].openOrders.some((o) => o.coin === quote.coin);
+
+        // Accept active symbol quotes AND off-screen watched position quotes (P1-02, P1-08)
+        if (quote.coin !== state.activeCoin && !hasPositionOrOrder) return;
+
+        // Enforce monotonic exchange timestamp so stale L2 never overwrites newer BBO (P1-14)
+        const existingQuote = state.quotesByCoin[quote.coin];
+        const mergedQuote = mergeMonotonicTopQuote(existingQuote, quote);
+        if (mergedQuote === existingQuote) return;
 
         set((s) => {
           const prevMarket = s.markets[quote.coin];
@@ -316,25 +390,35 @@ export const useMarketStore = create<MarketState>((set, get) => ({
                 ...s.markets,
                 [quote.coin]: {
                   ...prevMarket,
-                  bestBid: quote.bestBid > 0 ? quote.bestBid : prevMarket.bestBid,
-                  bestAsk: quote.bestAsk > 0 ? quote.bestAsk : prevMarket.bestAsk,
+                  bestBid: mergedQuote.bestBid,
+                  bestAsk: mergedQuote.bestAsk,
                 },
               }
             : s.markets;
-          return { topQuote: quote, markets: nextMarkets };
+          return {
+            quotesByCoin: { ...s.quotesByCoin, [quote.coin]: mergedQuote },
+            topQuote: quote.coin === s.activeCoin ? mergedQuote : s.topQuote,
+            markets: nextMarkets,
+          };
         });
 
-        // Executable quote matching for resting limit orders (P1-14, P2-08)
-        const feed = get().effectiveFeed;
-        const paper = usePaperStore.getState();
-        if (paper.accounts[feed].openOrders.some((o) => o.coin === quote.coin)) {
-          paper.processQuoteTick(
+        // Executable quote matching for resting limit orders & pending off-screen TP triggers (P1-08, P1-14, P2-08)
+        const ledger = usePaperStore.getState().accounts[feed];
+        if (
+          ledger.positions[quote.coin]?.pendingTpTriggered ||
+          ledger.openOrders.some((o) => o.coin === quote.coin)
+        ) {
+          const builderFeeBps = useBrandStore.getState().builderFeeBps;
+          const marketTierCap = get().markets[quote.coin]?.singleTierMaxNotionalUsd;
+          usePaperStore.getState().processQuoteTick(
             feed,
             quote.coin,
-            quote.bestBid,
-            quote.bestAsk,
-            quote.bestBidSize,
-            quote.bestAskSize,
+            mergedQuote.bestBid,
+            mergedQuote.bestAsk,
+            mergedQuote.bestBidSize,
+            mergedQuote.bestAskSize,
+            builderFeeBps,
+            marketTierCap,
           );
         }
       },
@@ -373,9 +457,10 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (coin !== cur.activeCoin || timeframe !== cur.activeTimeframe) return;
 
         const key = bufferKey(cur.effectiveFeed, coin, timeframe);
-        const existing = cur.candleBuffers[key] ?? [];
-        // Merge snapshot with any newer WS bars without clobbering fresh ticks (P2-07)
-        const merged = mergeCandleSnapshotWithLive(existing, incoming);
+        const wsRecords = cur.wsCandlesByKey[key] ?? {};
+        const reqStartedAt = cur.snapshotRequestedAtByKey[key] ?? 0;
+        // Merge fresh REST snapshot cleanly while preserving in-flight WS bars (P2-07)
+        const merged = mergeCandleSnapshotWithLive(incoming, wsRecords, reqStartedAt);
         set((s) => ({
           candleBuffers: { ...s.candleBuffers, [key]: merged },
           candles: merged,
@@ -391,8 +476,13 @@ export const useMarketStore = create<MarketState>((set, get) => ({
 
         const key = bufferKey(cur.effectiveFeed, coin, timeframe);
         const merged = upsertCandleBar(cur.candleBuffers[key] ?? cur.candles, candle);
+        const prevWs = cur.wsCandlesByKey[key] ?? {};
         set((s) => ({
           candleBuffers: { ...s.candleBuffers, [key]: merged },
+          wsCandlesByKey: {
+            ...s.wsCandlesByKey,
+            [key]: { ...prevWs, [candle.time]: { bar: candle, receivedAt: Date.now() } },
+          },
           candles: merged,
           latestCandle: candle,
         }));
@@ -410,29 +500,33 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     // Refuse selecting an unsupported symbol once the current feed universe has loaded (P1-02)
     if (Object.keys(cur.markets).length > 0 && !cur.markets[coin]) return;
 
-    const cached = cur.candleBuffers[bufferKey(cur.effectiveFeed, coin, cur.activeTimeframe)] ?? [];
-    set({
+    const nextKey = bufferKey(cur.effectiveFeed, coin, cur.activeTimeframe);
+    const cached = cur.candleBuffers[nextKey] ?? [];
+    set((s) => ({
       activeCoin: coin,
       orderBook: null,
-      topQuote: null,
+      topQuote: s.quotesByCoin[coin] ?? null,
       trades: [],
       candles: cached,
       latestCandle: cached[cached.length - 1] ?? null,
       candleVersion: cur.candleVersion + 1,
-    });
+      snapshotRequestedAtByKey: { ...s.snapshotRequestedAtByKey, [nextKey]: Date.now() },
+    }));
     controller.subscribeMarket(coin, cur.activeTimeframe);
   },
 
   setActiveTimeframe: (tf) => {
     const cur = get();
     if (tf === cur.activeTimeframe) return;
-    const cached = cur.candleBuffers[bufferKey(cur.effectiveFeed, cur.activeCoin, tf)] ?? [];
-    set({
+    const nextKey = bufferKey(cur.effectiveFeed, cur.activeCoin, tf);
+    const cached = cur.candleBuffers[nextKey] ?? [];
+    set((s) => ({
       activeTimeframe: tf,
       candles: cached,
       latestCandle: cached[cached.length - 1] ?? null,
       candleVersion: cur.candleVersion + 1,
-    });
+      snapshotRequestedAtByKey: { ...s.snapshotRequestedAtByKey, [nextKey]: Date.now() },
+    }));
     controller.subscribeMarket(cur.activeCoin, tf);
   },
 

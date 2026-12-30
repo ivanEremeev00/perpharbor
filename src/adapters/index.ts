@@ -65,6 +65,10 @@ export class MarketFeedController {
     this.activeAdapter?.subscribeMarket(coin, timeframe);
   }
 
+  setWatchedCoins(coins: readonly string[]): void {
+    this.activeAdapter?.setWatchedCoins?.(coins);
+  }
+
   getMode(): FeedMode {
     return this.mode;
   }

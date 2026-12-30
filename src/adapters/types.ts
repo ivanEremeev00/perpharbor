@@ -61,8 +61,10 @@ export interface TopQuote {
   midPrice: number;
   spread: number;
   spreadPct: number;
-  /** Independently timestamped BBO quote update */
+  /** Exchange-reported timestamp of the quote (used for monotonic L2 vs BBO reconciliation) */
   timestamp: number;
+  /** Local receipt timestamp in ms (used for executable quote freshness checks) */
+  receivedAt?: number;
 }
 
 export interface TradeTick {
@@ -116,5 +118,7 @@ export interface MarketFeedAdapter {
   readonly label: string;
   connect(coin: string, timeframe: Timeframe, callbacks: FeedCallbacks): void;
   subscribeMarket(coin: string, timeframe: Timeframe): void;
+  /** Optional list of additional off-screen coins with open positions needing live BBO quotes (P1-08) */
+  setWatchedCoins?(coins: readonly string[]): void;
   disconnect(): void;
 }

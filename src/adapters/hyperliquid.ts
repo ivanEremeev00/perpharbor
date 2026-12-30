@@ -379,6 +379,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private activeTimeframe: Timeframe = '15m';
   private subscribedCoin: string | null = null;
   private subscribedTimeframe: Timeframe | null = null;
+  private watchedCoins: Set<string> = new Set();
+  private subscribedBboCoins: Set<string> = new Set();
 
   // Connection lifecycle & idempotency guards (P1-04, P1-05)
   private sessionId = 0;
@@ -390,7 +392,11 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private metaRefreshTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private staleWatchdogTimer: ReturnType<typeof setInterval> | null = null;
-  private lastValidWsFrameAt = 0;
+  /** Timestamp of last observed executable quote (bbo / l2Book) for activeCoin (P1-05) */
+  private lastExecutableQuoteAt = 0;
+  private quoteWindowStartAt = 0;
+  /** Highest exchange quote timestamp emitted per coin for monotonic L2 vs BBO ordering (P1-14) */
+  private maxQuoteExchangeTsByCoin: Map<string, number> = new Map();
 
   // Independent cancellation tokens for metadata vs candle snapshots (P1-04)
   private metaGen = 0;
@@ -430,6 +436,10 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.hasConnectedBefore = false;
     this.hasReceivedMeta = false;
     this.marketsCache = {};
+    this.subscribedBboCoins.clear();
+    this.maxQuoteExchangeTsByCoin.clear();
+    this.lastExecutableQuoteAt = 0;
+    this.quoteWindowStartAt = Date.now();
 
     callbacks.onStatus('connecting');
     void this.bootstrapRest(currentSession, coin, timeframe);
@@ -450,9 +460,22 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.activeCoin = coin;
     this.activeTimeframe = timeframe;
 
+    if (prevCoin !== coin) {
+      // Require fresh observed executable quote for the newly selected symbol (P1-05)
+      this.lastExecutableQuoteAt = 0;
+      this.quoteWindowStartAt = Date.now();
+    }
+
     if (prevCoin !== coin || prevTf !== timeframe) {
       this.syncSubscriptions();
       void this.fetchCandles(this.sessionId, coin, timeframe);
+    }
+  }
+
+  setWatchedCoins(coins: readonly string[]): void {
+    this.watchedCoins = new Set(coins.filter(Boolean));
+    if (!this.disposed) {
+      this.syncSubscriptions();
     }
   }
 
@@ -463,6 +486,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.callbacks = null;
     this.subscribedCoin = null;
     this.subscribedTimeframe = null;
+    this.subscribedBboCoins.clear();
+    this.maxQuoteExchangeTsByCoin.clear();
 
     this.metaGen += 1;
     this.metaAbort?.abort();
@@ -492,7 +517,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       clearInterval(this.staleWatchdogTimer);
       this.staleWatchdogTimer = null;
     }
-    this.lastValidWsFrameAt = 0;
+    this.lastExecutableQuoteAt = 0;
+    this.quoteWindowStartAt = 0;
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -677,12 +703,13 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       clearInterval(this.staleWatchdogTimer);
       this.staleWatchdogTimer = null;
     }
-    this.lastValidWsFrameAt = 0;
+    this.lastExecutableQuoteAt = 0;
+    this.quoteWindowStartAt = 0;
 
     const socketId = ++this.socketSeq;
     this.activeSocketId = socketId;
     let terminated = false;
-    let receivedValidFrame = false;
+    let receivedExecutableQuoteOnSocket = false;
 
     const terminateSocket = (reason: string) => {
       if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId) {
@@ -750,6 +777,9 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       }
       this.subscribedCoin = null;
       this.subscribedTimeframe = null;
+      this.subscribedBboCoins.clear();
+      this.lastExecutableQuoteAt = 0;
+      this.quoteWindowStartAt = Date.now();
 
       this.sendJson({ method: 'subscribe', subscription: { type: 'allMids' } });
       this.syncSubscriptions();
@@ -768,17 +798,19 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
         }
       }, 25_000);
 
-      // Watchdog expires stale executable quotes if WS stream goes silent past wsStaleTimeoutMs (P1-05)
-      this.lastValidWsFrameAt = Date.now();
+      // Watchdog strictly monitors executable quote (bbo / l2Book) freshness on activeCoin (P1-05):
+      // allMids, trades, and REST marks do NOT keep executable quotes alive!
       if (this.staleWatchdogTimer !== null) clearInterval(this.staleWatchdogTimer);
       const checkIntervalMs = Math.max(50, Math.min(5_000, Math.floor(this.wsStaleTimeoutMs / 3)));
       this.staleWatchdogTimer = setInterval(() => {
         if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId) {
           return;
         }
-        const elapsed = Date.now() - this.lastValidWsFrameAt;
+        const referenceTs =
+          this.lastExecutableQuoteAt > 0 ? this.lastExecutableQuoteAt : this.quoteWindowStartAt;
+        const elapsed = Date.now() - referenceTs;
         if (elapsed >= this.wsStaleTimeoutMs) {
-          const reason = `Live WebSocket quote stream silent for ${Math.round(elapsed / 1000)}s — quotes expired`;
+          const reason = `No fresh executable quote (BBO/L2) for ${this.activeCoin} in ${Math.round(elapsed / 1000)}s — quotes expired`;
           this.callbacks?.onQuoteExpired?.(reason);
           terminateSocket(reason);
         }
@@ -792,15 +824,24 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       const parsed = parseHlWsMessage(event.data);
       if (parsed.kind === 'ignore') return;
 
-      this.lastValidWsFrameAt = Date.now();
-
-      // Require fresh valid market-data frames before declaring healthy and resetting retry budget (P1-05)
-      if (!receivedValidFrame) {
-        receivedValidFrame = true;
-        this.hasReceivedAnyLiveData = true;
-        this.reconnectAttempts = 0;
-        this.callbacks.onStatus('live');
-      }
+      const markQuoteFreshIfActive = (quoteCoin: string, quote: TopQuote) => {
+        const nowMs = Date.now();
+        const prevTs = this.maxQuoteExchangeTsByCoin.get(quoteCoin) ?? 0;
+        // Enforce monotonic exchange timestamp so an older L2 never overwrites a newer BBO (P1-14)
+        if (quote.timestamp >= prevTs) {
+          this.maxQuoteExchangeTsByCoin.set(quoteCoin, quote.timestamp);
+          this.callbacks?.onTopQuote({ ...quote, receivedAt: nowMs });
+        }
+        if (quoteCoin === this.activeCoin && (quote.bestBid > 0 || quote.bestAsk > 0)) {
+          this.lastExecutableQuoteAt = nowMs;
+          if (!receivedExecutableQuoteOnSocket) {
+            receivedExecutableQuoteOnSocket = true;
+            this.hasReceivedAnyLiveData = true;
+            this.reconnectAttempts = 0;
+            this.callbacks?.onStatus('live');
+          }
+        }
+      };
 
       if (parsed.kind === 'allMids') {
         this.callbacks.onMids(parsed.mids);
@@ -832,7 +873,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           const bestBid = parsed.book.bids[0]?.price ?? 0;
           const bestAsk = parsed.book.asks[0]?.price ?? 0;
           if (bestBid > 0 || bestAsk > 0) {
-            this.callbacks.onTopQuote({
+            markQuoteFreshIfActive(parsed.book.coin, {
               coin: parsed.book.coin,
               bestBid,
               bestBidSize: parsed.book.bids[0]?.size ?? 0,
@@ -846,9 +887,10 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           }
         }
       } else if (parsed.kind === 'bbo') {
-        if (parsed.quote.coin === this.activeCoin) {
+        if (parsed.quote.coin === this.activeCoin || this.watchedCoins.has(parsed.quote.coin)) {
           // BBO updates ONLY the separately timestamped top quote; never prunes L2 depth (P1-03)
-          this.callbacks.onTopQuote(parsed.quote);
+          // Also delivers executable quotes for off-screen watched positions (P1-08)
+          markQuoteFreshIfActive(parsed.quote.coin, parsed.quote);
         }
       } else if (parsed.kind === 'trades') {
         const filtered = parsed.trades.filter((t) => t.coin === this.activeCoin);
@@ -883,10 +925,6 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       });
       this.sendJson({
         method: 'unsubscribe',
-        subscription: { type: 'bbo', coin: this.subscribedCoin },
-      });
-      this.sendJson({
-        method: 'unsubscribe',
         subscription: { type: 'trades', coin: this.subscribedCoin },
       });
       this.sendJson({
@@ -917,10 +955,6 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       });
       this.sendJson({
         method: 'subscribe',
-        subscription: { type: 'bbo', coin: this.activeCoin },
-      });
-      this.sendJson({
-        method: 'subscribe',
         subscription: { type: 'trades', coin: this.activeCoin },
       });
       this.sendJson({
@@ -941,6 +975,27 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           interval: this.activeTimeframe,
         },
       });
+    }
+
+    // Maintain live BBO subscriptions for activeCoin + any off-screen coins with open positions (P1-08)
+    const desiredBboCoins = new Set<string>([this.activeCoin, ...this.watchedCoins]);
+    for (const oldCoin of Array.from(this.subscribedBboCoins)) {
+      if (!desiredBboCoins.has(oldCoin)) {
+        this.sendJson({
+          method: 'unsubscribe',
+          subscription: { type: 'bbo', coin: oldCoin },
+        });
+        this.subscribedBboCoins.delete(oldCoin);
+      }
+    }
+    for (const coin of desiredBboCoins) {
+      if (!this.subscribedBboCoins.has(coin)) {
+        this.sendJson({
+          method: 'subscribe',
+          subscription: { type: 'bbo', coin },
+        });
+        this.subscribedBboCoins.add(coin);
+      }
     }
 
     this.subscribedCoin = this.activeCoin;

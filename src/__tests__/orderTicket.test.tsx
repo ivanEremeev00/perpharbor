@@ -1,0 +1,214 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { OrderTicketPanel } from '../components/OrderTicketPanel';
+import { usePaperStore } from '../engine/paperStore';
+import { useMarketStore } from '../store/marketStore';
+
+describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1-05, P2-05)', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    usePaperStore.getState().setLiveExecutionPaused(false);
+    usePaperStore.getState().resetAccount('live');
+    usePaperStore.getState().setActiveFeed('live');
+  });
+
+  it('blocks market buy when only REST mark exists and zero executable ask has been observed (P1-05)', () => {
+    useMarketStore.setState({
+      feedMode: 'live',
+      effectiveFeed: 'live',
+      status: 'live',
+      activeCoin: 'BTC',
+      markets: {
+        BTC: {
+          coin: 'BTC',
+          markPrice: 110,
+          midPrice: 110,
+          lastPrice: 110,
+          bestBid: 0,
+          bestAsk: 0,
+          prevDayPrice: 100,
+          change24hPct: 10,
+          fundingRate: 0.00001,
+          openInterestUsd: 1_000_000,
+          volume24hUsd: 5_000_000,
+          maxLeverage: 40,
+          szDecimals: 5,
+          singleTierMaxNotionalUsd: 150_000_000,
+        },
+      },
+      orderBook: null,
+      topQuote: null,
+      quotesByCoin: {},
+    });
+
+    render(<OrderTicketPanel />);
+    const submitBtn = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.textContent).toContain('Waiting for Ask Quote');
+  });
+
+  it('flattens a near-full low-cash long via 100% USD crossing sell limit without reversing (P2-05)', () => {
+    const quote = {
+      coin: 'BTC',
+      bestBid: 109.99,
+      bestBidSize: 10_000,
+      bestAsk: 110,
+      bestAskSize: 10_000,
+      midPrice: 109.995,
+      spread: 0.01,
+      spreadPct: 0.009,
+      timestamp: 2000,
+      receivedAt: Date.now(),
+    };
+    useMarketStore.setState({
+      feedMode: 'live',
+      effectiveFeed: 'live',
+      status: 'live',
+      activeCoin: 'BTC',
+      markets: {
+        BTC: {
+          coin: 'BTC',
+          markPrice: 110,
+          midPrice: 109.995,
+          lastPrice: 110,
+          bestBid: 109.99,
+          bestAsk: 110,
+          prevDayPrice: 100,
+          change24hPct: 10,
+          fundingRate: 0.00001,
+          openInterestUsd: 1_000_000,
+          volume24hUsd: 5_000_000,
+          maxLeverage: 40,
+          szDecimals: 5,
+          singleTierMaxNotionalUsd: 150_000_000,
+        },
+      },
+      orderBook: {
+        coin: 'BTC',
+        bids: [{ price: 109.99, size: 10_000, total: 10_000, orders: 5 }],
+        asks: [{ price: 110, size: 10_000, total: 10_000, orders: 5 }],
+        spread: 0.01,
+        spreadPct: 0.009,
+        midPrice: 109.995,
+        timestamp: 2000,
+      },
+      topQuote: quote,
+      quotesByCoin: { BTC: quote },
+    });
+
+    // Open near-full 40x long leaving ~$0.01 free cash
+    const open = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 110,
+      sizeUsd: 392_926.9091, // 3,572.06281 coins @ 110
+      leverage: 40,
+      maxLeverage: 40,
+      szDecimals: 5,
+      singleTierMaxNotionalUsd: 150_000_000,
+      builderFeeBps: 0,
+      executableBid: 109.99,
+      executableAsk: 110,
+      executableAskSize: 10_000,
+      quoteTimestamp: 2000,
+      bookTimestamp: 2000,
+    });
+    expect(open.ok).toBe(true);
+    expect(usePaperStore.getState().cashBalance).toBeLessThan(1);
+    expect(usePaperStore.getState().positions.BTC?.side).toBe('long');
+
+    render(<OrderTicketPanel />);
+
+    // Select Short, Limit 99 (crossing away from bid 109.99), click 100% USD, submit
+    fireEvent.click(screen.getByTestId('side-short-btn'));
+    fireEvent.click(screen.getByTestId('ordertype-limit-btn'));
+    fireEvent.change(screen.getByTestId('limit-price-input'), { target: { value: '99' } });
+    fireEvent.click(screen.getByTestId('size-pct-100'));
+    fireEvent.click(screen.getByTestId('submit-order-btn'));
+
+    // Position MUST flatten completely to undefined — NEVER reverse into Short!
+    expect(usePaperStore.getState().positions.BTC).toBeUndefined();
+  });
+
+  it('flattens a near-full low-cash short via 100% USD crossing buy limit without reversing (P2-05)', () => {
+    const quote = {
+      coin: 'BTC',
+      bestBid: 109.9,
+      bestBidSize: 10_000,
+      bestAsk: 110,
+      bestAskSize: 10_000,
+      midPrice: 109.95,
+      spread: 0.1,
+      spreadPct: 0.09,
+      timestamp: 2000,
+      receivedAt: Date.now(),
+    };
+    useMarketStore.setState({
+      feedMode: 'live',
+      effectiveFeed: 'live',
+      status: 'live',
+      activeCoin: 'BTC',
+      markets: {
+        BTC: {
+          coin: 'BTC',
+          markPrice: 110,
+          midPrice: 109.95,
+          lastPrice: 110,
+          bestBid: 109.9,
+          bestAsk: 110,
+          prevDayPrice: 100,
+          change24hPct: 10,
+          fundingRate: 0.00001,
+          openInterestUsd: 1_000_000,
+          volume24hUsd: 5_000_000,
+          maxLeverage: 40,
+          szDecimals: 5,
+          singleTierMaxNotionalUsd: 150_000_000,
+        },
+      },
+      orderBook: {
+        coin: 'BTC',
+        bids: [{ price: 109.9, size: 10_000, total: 10_000, orders: 5 }],
+        asks: [{ price: 110, size: 10_000, total: 10_000, orders: 5 }],
+        spread: 0.1,
+        spreadPct: 0.09,
+        midPrice: 109.95,
+        timestamp: 2000,
+      },
+      topQuote: quote,
+      quotesByCoin: { BTC: quote },
+    });
+
+    const open = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'short',
+      limitPrice: 109.9,
+      sizeUsd: 392_926.9,
+      leverage: 40,
+      maxLeverage: 40,
+      szDecimals: 5,
+      singleTierMaxNotionalUsd: 150_000_000,
+      builderFeeBps: 0,
+      executableBid: 109.9,
+      executableAsk: 110,
+      executableBidSize: 10_000,
+      quoteTimestamp: 2000,
+      bookTimestamp: 2000,
+    });
+    expect(open.ok).toBe(true);
+    expect(usePaperStore.getState().cashBalance).toBeLessThan(1);
+    expect(usePaperStore.getState().positions.BTC?.side).toBe('short');
+
+    render(<OrderTicketPanel />);
+
+    // Select Long, Limit 125 (crossing away from ask 110), click 100% USD, submit
+    fireEvent.click(screen.getByTestId('side-long-btn'));
+    fireEvent.click(screen.getByTestId('ordertype-limit-btn'));
+    fireEvent.change(screen.getByTestId('limit-price-input'), { target: { value: '125' } });
+    fireEvent.click(screen.getByTestId('size-pct-100'));
+    fireEvent.click(screen.getByTestId('submit-order-btn'));
+
+    // Position MUST flatten cleanly to undefined — NEVER reverse into Long!
+    expect(usePaperStore.getState().positions.BTC).toBeUndefined();
+  });
+});

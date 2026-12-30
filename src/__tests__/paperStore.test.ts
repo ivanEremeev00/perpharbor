@@ -471,4 +471,123 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(res.ok).toBe(true);
     expect(usePaperStore.getState().positions.BTC).toBeDefined();
   });
+
+  it('retains off-screen mark-triggered TP until a real executable quote arrives and fills at that quote with taker fee (P1-08)', () => {
+    // Long off-screen BTC @ 100 with TP 110
+    usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: 1_000,
+      leverage: 5,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      tpPrice: 110,
+    });
+
+    // Mark reaches 111 while off-screen with NO observed executable bid (bestBid = 0)
+    usePaperStore.getState().processMarkTick('live', 'BTC', 111, 0, { bestBid: 0, bestAsk: 0 });
+    expect(usePaperStore.getState().positions.BTC).toBeDefined();
+    expect(usePaperStore.getState().positions.BTC?.pendingTpTriggered).toBe(true);
+    expect(usePaperStore.getState().tradeHistory).toHaveLength(1); // Must NOT have filled at mark 111!
+
+    // Persists across storage reload
+    usePaperStore.getState().reloadFromStorage();
+    expect(usePaperStore.getState().positions.BTC?.pendingTpTriggered).toBe(true);
+
+    // First real executable bid arrives at 109.5 -> executes pending TP immediately at 109.5 with taker fee
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 109.5, 110, 50, 50, 0);
+    expect(usePaperStore.getState().positions.BTC).toBeUndefined();
+    const longFill = usePaperStore.getState().tradeHistory[0]!;
+    expect(longFill.action).toBe('tp');
+    expect(longFill.orderType).toBe('market');
+    expect(longFill.price).toBe(109.5);
+    expect(longFill.feeUsd).toBeCloseTo((10 * 109.5 * DEFAULT_EXCHANGE_TAKER_FEE_BPS) / 10_000, 6);
+
+    // Short off-screen ETH @ 100 with TP 90
+    usePaperStore.getState().placeMarketOrder({
+      coin: 'ETH',
+      side: 'short',
+      sizeUsd: 1_000,
+      leverage: 5,
+      maxLeverage: 25,
+      szDecimals: 4,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      tpPrice: 90,
+    });
+    usePaperStore.getState().processMarkTick('live', 'ETH', 89, 0, { bestBid: 0, bestAsk: 0 });
+    expect(usePaperStore.getState().positions.ETH?.pendingTpTriggered).toBe(true);
+
+    usePaperStore.getState().processQuoteTick('live', 'ETH', 90, 90.5, 50, 50, 0);
+    expect(usePaperStore.getState().positions.ETH).toBeUndefined();
+    const shortFill = usePaperStore.getState().tradeHistory[0]!;
+    expect(shortFill.action).toBe('tp');
+    expect(shortFill.price).toBe(90.5);
+    expect(shortFill.feeUsd).toBeCloseTo((10 * 90.5 * DEFAULT_EXCHANGE_TAKER_FEE_BPS) / 10_000, 6);
+  });
+
+  it('caps resting fills strictly at observed liquidity and refunds sub-dollar dust instead of overfilling (P1-14)', () => {
+    // 1-coin resting buy @ 100 ($100 notional, 10x -> $10 margin + $0.015 fee)
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 100,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 3,
+      builderFeeBps: 0,
+      executableBid: 104,
+      executableAsk: 105,
+    });
+
+    // Only 0.995 coins available at ask 100 -> MUST fill strictly 0.995 (NEVER 1.000!), cancel $0.50 dust, and refund its unused reserve
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99.5, 100, 10, 0.995);
+
+    const s = usePaperStore.getState();
+    expect(s.openOrders).toHaveLength(0);
+    expect(s.positions.SOL?.sizeCoins).toBe(0.995);
+    expect(s.tradeHistory[0]?.sizeCoins).toBe(0.995);
+    // Exact accounting: 10,000 - (0.995 * 100 / 10) margin - (0.995 * 100 * 1.5 / 10000) fee
+    const expectedCash = STARTING_PAPER_EQUITY - 9.95 - (99.5 * DEFAULT_EXCHANGE_MAKER_FEE_BPS) / 10_000;
+    expect(s.cashBalance).toBeCloseTo(expectedCash, 6);
+  });
+
+  it('carries instrument single-tier cap on resting orders across reload so $4M BTC fills cleanly (P1-07/P2)', () => {
+    usePaperStore.setState((prev) => ({
+      ...prev,
+      cashBalance: 1_000_000,
+      accounts: {
+        ...prev.accounts,
+        live: { ...prev.accounts.live, cashBalance: 1_000_000 },
+      },
+    }));
+
+    // Passive $4M BTC buy with BTC's $150M first-tier cap
+    const placed = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 4_000_000,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      singleTierMaxNotionalUsd: 150_000_000,
+      builderFeeBps: 0,
+      executableBid: 105,
+      executableAsk: 106,
+    });
+    expect(placed.ok).toBe(true);
+
+    // Reload from localStorage -> cap must survive reload!
+    usePaperStore.getState().reloadFromStorage();
+    expect(usePaperStore.getState().openOrders[0]?.singleTierMaxNotionalUsd).toBe(150_000_000);
+
+    // Fill all 40,000 coins at ask 100 (50,000 available) -> MUST fill cleanly, NOT vanish under $3M fallback!
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 99.5, 100, 50_000, 50_000);
+    expect(usePaperStore.getState().openOrders).toHaveLength(0);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(40_000);
+  });
 });

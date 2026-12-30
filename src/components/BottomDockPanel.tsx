@@ -24,6 +24,7 @@ export function BottomDockPanel() {
 
   const markets = useMarketStore((s) => s.markets);
   const topQuote = useMarketStore((s) => s.topQuote);
+  const quotesByCoin = useMarketStore((s) => s.quotesByCoin);
   const setActiveCoin = useMarketStore((s) => s.setActiveCoin);
   const builderFeeBps = useBrandStore((s) => s.builderFeeBps);
 
@@ -56,18 +57,18 @@ export function BottomDockPanel() {
 
   const isPaused = activeFeed === 'live' && liveExecutionPaused;
 
-  const getExecQuotes = (coin: string, fallbackPrice: number) => {
+  // Strictly observed executable quotes — NEVER substitute markPrice (P1-05)
+  const getExecQuotes = (coin: string) => {
     const m = markets[coin];
+    const q = quotesByCoin[coin];
     const bid =
       (topQuote && topQuote.coin === coin && topQuote.bestBid > 0 ? topQuote.bestBid : 0) ||
-      (m && m.bestBid > 0 ? m.bestBid : 0) ||
-      (m && m.markPrice > 0 ? m.markPrice : 0) ||
-      fallbackPrice;
+      (q && q.bestBid > 0 ? q.bestBid : 0) ||
+      (m && m.bestBid > 0 ? m.bestBid : 0);
     const ask =
       (topQuote && topQuote.coin === coin && topQuote.bestAsk > 0 ? topQuote.bestAsk : 0) ||
-      (m && m.bestAsk > 0 ? m.bestAsk : 0) ||
-      (m && m.markPrice > 0 ? m.markPrice : 0) ||
-      fallbackPrice;
+      (q && q.bestAsk > 0 ? q.bestAsk : 0) ||
+      (m && m.bestAsk > 0 ? m.bestAsk : 0);
     return { bid, ask };
   };
 
@@ -220,9 +221,10 @@ export function BottomDockPanel() {
                     const roe = calcRoePct(uPnl, pos.margin);
                     const notional = pos.sizeCoins * mark;
                     const isProfit = uPnl >= 0;
-                    const quotes = getExecQuotes(pos.coin, mark);
+                    const quotes = getExecQuotes(pos.coin);
                     const closeExec = pos.side === 'long' ? quotes.bid : quotes.ask;
                     const reverseOpenExec = pos.side === 'long' ? quotes.bid : quotes.ask;
+                    const hasExecQuote = closeExec > 0;
 
                     return (
                       <tr
@@ -280,6 +282,7 @@ export function BottomDockPanel() {
                               {pos.tpPrice && (
                                 <span style={{ color: 'var(--long)' }}>
                                   TP ${formatPrice(pos.tpPrice, pos.szDecimals)}
+                                  {pos.pendingTpTriggered ? ' (pending)' : ''}
                                 </span>
                               )}
                               {pos.slPrice && (
@@ -296,7 +299,8 @@ export function BottomDockPanel() {
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              disabled={isPaused}
+                              disabled={isPaused || !hasExecQuote}
+                              title={!hasExecQuote ? `Waiting for executable quote on ${pos.coin}` : undefined}
                               data-testid={`reverse-position-${pos.coin}`}
                               onClick={() => {
                                 const res = reversePosition(
@@ -323,7 +327,8 @@ export function BottomDockPanel() {
                             </button>
                             <button
                               type="button"
-                              disabled={isPaused}
+                              disabled={isPaused || !hasExecQuote}
+                              title={!hasExecQuote ? `Waiting for executable quote on ${pos.coin}` : undefined}
                               data-testid={`close-position-${pos.coin}`}
                               onClick={() => {
                                 const res = closePosition(pos.coin, closeExec, builderFeeBps);

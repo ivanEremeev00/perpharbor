@@ -36,6 +36,8 @@ export interface PaperPosition {
   liqPrice: number;
   tpPrice: number | null;
   slPrice: number | null;
+  /** True when exchange markPrice crossed tpPrice while no fresh executable quote was available (P1-08) */
+  pendingTpTriggered?: boolean;
   openedAt: number;
 }
 
@@ -50,6 +52,8 @@ export interface PaperLimitOrder {
   leverage: number;
   maxLeverage: number;
   szDecimals: number;
+  /** Instrument single-tier notional limit persisted with the order (null = uncapped single tier) (P1-07/P2) */
+  singleTierMaxNotionalUsd: number | null;
   /** Disclosed fee schedule snapshotted at order placement (P2-08) */
   exchangeMakerFeeBps: number;
   builderFeeBps: number;
@@ -238,6 +242,7 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
     liqPrice,
     tpPrice: tpValid ? rawTp : null,
     slPrice: slValid ? rawSl : null,
+    pendingTpTriggered: Boolean(r.pendingTpTriggered) && tpValid,
     openedAt: isFinitePositive(r.openedAt) ? r.openedAt : Date.now(),
   };
 }
@@ -270,6 +275,12 @@ function validateOrder(raw: unknown, fallbackSeq: number): PaperLimitOrder | nul
   const rawSl = sanitizeNullablePrice(r.slPrice);
   const tpValid = rawTp !== null && validateBracketPrices(side, r.limitPrice, rawTp, null).valid;
   const slValid = rawSl !== null && validateBracketPrices(side, r.limitPrice, null, rawSl).valid;
+  const singleTierMaxNotionalUsd =
+    r.singleTierMaxNotionalUsd === null
+      ? null
+      : isFinitePositive(r.singleTierMaxNotionalUsd)
+        ? r.singleTierMaxNotionalUsd
+        : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
 
   return {
     id: r.id,
@@ -282,6 +293,7 @@ function validateOrder(raw: unknown, fallbackSeq: number): PaperLimitOrder | nul
     leverage: clampLeverage(r.leverage, maxLeverage),
     maxLeverage,
     szDecimals,
+    singleTierMaxNotionalUsd,
     exchangeMakerFeeBps: isFiniteNonNegative(r.exchangeMakerFeeBps)
       ? r.exchangeMakerFeeBps
       : DEFAULT_EXCHANGE_MAKER_FEE_BPS,
@@ -882,7 +894,7 @@ export interface PaperState {
     builderFeeBps: number,
     execQuote?: { bestBid?: number; bestAsk?: number },
   ) => void;
-  /** Executable quote matching for passive resting limit orders (P1-14, P2-08) */
+  /** Executable quote matching for passive resting limit orders & pending TP triggers (P1-08, P1-14, P2-08) */
   processQuoteTick: (
     feed: FeedMode,
     coin: string,
@@ -890,6 +902,8 @@ export interface PaperState {
     bestAsk: number,
     bidSize?: number,
     askSize?: number,
+    builderFeeBps?: number,
+    marketSingleTierCap?: number | null,
   ) => void;
   resetAccount: (feed?: FeedMode) => void;
   reloadFromStorage: () => void;
@@ -1028,12 +1042,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       input.executableAsk,
     );
 
-    const tierCap =
+    const storedTierCap: number | null =
       input.singleTierMaxNotionalUsd === null
-        ? Infinity
+        ? null
         : isFinitePositive(input.singleTierMaxNotionalUsd)
           ? input.singleTierMaxNotionalUsd
           : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
+
+    const tierCap = storedTierCap === null ? Infinity : storedTierCap;
 
     let working = s.accounts[feed];
 
@@ -1124,6 +1140,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
               leverage,
               maxLeverage,
               szDecimals,
+              singleTierMaxNotionalUsd: storedTierCap,
               exchangeMakerFeeBps: DEFAULT_EXCHANGE_MAKER_FEE_BPS,
               builderFeeBps,
               reservedMargin,
@@ -1197,6 +1214,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       leverage,
       maxLeverage,
       szDecimals,
+      singleTierMaxNotionalUsd: storedTierCap,
       exchangeMakerFeeBps: DEFAULT_EXCHANGE_MAKER_FEE_BPS,
       builderFeeBps,
       reservedMargin,
@@ -1383,20 +1401,42 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       }
     }
 
-    // 3. Mark-driven Take Profit (Market TP: executes at observed executable quote with taker fee,
-    // never inventing liquidity at tpPrice above bestBid or below bestAsk!) (P1-08)
+    // 3. Mark-driven Take Profit (Market TP):
+    // Requires a REAL observed executable exit quote (bestBid for Long, bestAsk for Short) —
+    // NEVER substitutes markPrice! If off-screen with no executable quote yet, retain
+    // `pendingTpTriggered: true` and fill on the first eligible quote tick (P1-08).
     if (pos.tpPrice !== null) {
       const tpHit = pos.side === 'long' ? markPrice >= pos.tpPrice : markPrice <= pos.tpPrice;
       if (tpHit) {
-        const { next, result } = closePositionOnLedger(ledger, {
-          coin,
-          exitPrice: executableExit,
-          exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
-          builderFeeBps: safeBuilderBps,
-          action: 'tp',
-        });
-        if (result.ok) {
-          const nextAccounts = { ...get().accounts, [feed]: next };
+        const observedExitQuote =
+          pos.side === 'long'
+            ? isFinitePositive(execQuote?.bestBid)
+              ? execQuote.bestBid
+              : 0
+            : isFinitePositive(execQuote?.bestAsk)
+              ? execQuote.bestAsk
+              : 0;
+
+        if (observedExitQuote > 0) {
+          const { next, result } = closePositionOnLedger(ledger, {
+            coin,
+            exitPrice: observedExitQuote,
+            exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+            builderFeeBps: safeBuilderBps,
+            action: 'tp',
+          });
+          if (result.ok) {
+            const nextAccounts = { ...get().accounts, [feed]: next };
+            set(projectActive(get().activeFeed, nextAccounts));
+            savePaperAccounts(nextAccounts);
+          }
+        } else if (!pos.pendingTpTriggered) {
+          const updatedPos: PaperPosition = { ...pos, pendingTpTriggered: true };
+          const nextLedger: PaperAccountLedger = {
+            ...ledger,
+            positions: { ...ledger.positions, [coin]: updatedPos },
+          };
+          const nextAccounts = { ...get().accounts, [feed]: nextLedger };
           set(projectActive(get().activeFeed, nextAccounts));
           savePaperAccounts(nextAccounts);
         }
@@ -1404,23 +1444,62 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     }
   },
 
-  processQuoteTick: (feed, coin, bestBid, bestAsk, bidSize, askSize) => {
+  processQuoteTick: (
+    feed,
+    coin,
+    bestBid,
+    bestAsk,
+    bidSize,
+    askSize,
+    builderFeeBps = 0,
+    marketSingleTierCap,
+  ) => {
     const s = get();
     if (feed === 'live' && s.liveExecutionPaused) return;
     if (!isFinitePositive(bestBid) && !isFinitePositive(bestAsk)) return;
 
-    const ledger = s.accounts[feed];
+    let working: PaperAccountLedger = { ...s.accounts[feed] };
+    let mutated = false;
 
-    // Partition buys and sells independently so opposite-side orders NEVER distort price priority (P2-08)
-    const matchingLongs = ledger.openOrders
+    // 1. Execute any off-screen position whose TP was already triggered by markPx once a fresh
+    // executable quote arrives on the required side (P1-08)
+    const pendingPos = working.positions[coin];
+    if (pendingPos?.pendingTpTriggered) {
+      const exitPx = pendingPos.side === 'long' ? bestBid : bestAsk;
+      const exitSize = pendingPos.side === 'long' ? bidSize : askSize;
+      const hasLiquidity = typeof exitSize === 'number' ? Number.isFinite(exitSize) && exitSize > 0 : true;
+      if (isFinitePositive(exitPx) && hasLiquidity) {
+        const { next, result } = closePositionOnLedger(working, {
+          coin,
+          exitPrice: exitPx,
+          exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+          builderFeeBps: clampBuilderFeeBps(builderFeeBps),
+          action: 'tp',
+        });
+        if (result.ok) {
+          working = next;
+          mutated = true;
+        }
+      }
+    }
+
+    // 2. Partition buys and sells independently so opposite-side orders NEVER distort price priority (P2-08)
+    const matchingLongs = working.openOrders
       .filter((o) => o.coin === coin && o.side === 'long' && isFinitePositive(bestAsk) && bestAsk <= o.limitPrice)
       .sort((a, b) => b.limitPrice - a.limitPrice || a.seq - b.seq);
 
-    const matchingShorts = ledger.openOrders
+    const matchingShorts = working.openOrders
       .filter((o) => o.coin === coin && o.side === 'short' && isFinitePositive(bestBid) && bestBid >= o.limitPrice)
       .sort((a, b) => a.limitPrice - b.limitPrice || a.seq - b.seq);
 
-    if (matchingLongs.length === 0 && matchingShorts.length === 0) return;
+    if (matchingLongs.length === 0 && matchingShorts.length === 0) {
+      if (mutated) {
+        const nextAccounts = { ...get().accounts, [feed]: working };
+        set(projectActive(get().activeFeed, nextAccounts));
+        savePaperAccounts(nextAccounts);
+      }
+      return;
+    }
 
     // Explicit numeric 0 size means ZERO liquidity (never fall back to Infinity!) (P1-14)
     let remainingAskLiquidity =
@@ -1429,13 +1508,13 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       typeof bidSize === 'number' ? (Number.isFinite(bidSize) && bidSize > 0 ? bidSize : 0) : Infinity;
 
     const updatedOrdersById = new Map<string, PaperLimitOrder | null>();
-    let working: PaperAccountLedger = { ...ledger };
 
     const processSideOrders = (orders: readonly PaperLimitOrder[], isLongSide: boolean) => {
       for (const order of orders) {
         const availableLiq = isLongSide ? remainingAskLiquidity : remainingBidLiquidity;
         if (availableLiq <= 0) break;
 
+        // Strictly cap every fill at observed available liquidity — NEVER overfill dust (P1-14)
         const fillCoins =
           availableLiq === Infinity
             ? order.sizeCoins
@@ -1443,20 +1522,26 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         if (fillCoins <= 0 || fillCoins * order.limitPrice < 1) continue;
 
         const leftAfterFill = subtractSizeCoins(order.sizeCoins, fillCoins, order.szDecimals);
-        const isFullFill = leftAfterFill <= 0 || leftAfterFill * order.limitPrice < 1;
-        const actualFillCoins = isFullFill ? order.sizeCoins : fillCoins;
-        const fillRatio = Math.min(1, actualFillCoins / order.sizeCoins);
-        const usedMargin = isFullFill ? order.reservedMargin : order.reservedMargin * fillRatio;
-        const usedFee = isFullFill ? order.reservedFee : order.reservedFee * fillRatio;
+        const isExactFullFill = leftAfterFill <= 0;
+        const isUnrestableDust = !isExactFullFill && leftAfterFill * order.limitPrice < 1;
+
+        const fillRatio = isExactFullFill ? 1 : Math.min(1, fillCoins / order.sizeCoins);
+        const usedMargin = isExactFullFill ? order.reservedMargin : order.reservedMargin * fillRatio;
+        const usedFee = isExactFullFill ? order.reservedFee : order.reservedFee * fillRatio;
+
+        // Carry instrument's single-tier cap across delayed fills & reloads (P1-07/P2)
+        const effectiveTierCap =
+          marketSingleTierCap !== undefined ? marketSingleTierCap : order.singleTierMaxNotionalUsd;
 
         // Fill at limitPrice using the order's SNAPSHOTTED maker + builder fee terms (P2-08)
         const { next, result } = executeFillOnLedger(working, {
           coin: order.coin,
           side: order.side,
-          sizeCoins: actualFillCoins,
+          sizeCoins: fillCoins,
           leverage: order.leverage,
           maxLeverage: order.maxLeverage,
           szDecimals: order.szDecimals,
+          singleTierMaxNotionalUsd: effectiveTierCap,
           executionPrice: order.limitPrice,
           orderType: 'limit',
           exchangeFeeBps: order.exchangeMakerFeeBps,
@@ -1468,13 +1553,23 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
         if (result.ok) {
           working = next;
+          mutated = true;
           if (isLongSide && remainingAskLiquidity !== Infinity) {
-            remainingAskLiquidity = subtractSizeCoins(remainingAskLiquidity, actualFillCoins, order.szDecimals);
+            remainingAskLiquidity = subtractSizeCoins(remainingAskLiquidity, fillCoins, order.szDecimals);
           } else if (!isLongSide && remainingBidLiquidity !== Infinity) {
-            remainingBidLiquidity = subtractSizeCoins(remainingBidLiquidity, actualFillCoins, order.szDecimals);
+            remainingBidLiquidity = subtractSizeCoins(remainingBidLiquidity, fillCoins, order.szDecimals);
           }
 
-          if (isFullFill) {
+          if (isExactFullFill) {
+            updatedOrdersById.set(order.id, null);
+          } else if (isUnrestableDust) {
+            // Cancel sub-$1 dust remainder and refund its unused reserve rather than overfilling (P1-14)
+            const unusedMargin = Math.max(0, order.reservedMargin - usedMargin);
+            const unusedFee = Math.max(0, order.reservedFee - usedFee);
+            working = {
+              ...working,
+              cashBalance: working.cashBalance + unusedMargin + unusedFee,
+            };
             updatedOrdersById.set(order.id, null);
           } else {
             updatedOrdersById.set(order.id, {
@@ -1491,6 +1586,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
             cashBalance: working.cashBalance + order.reservedMargin + order.reservedFee,
           };
           updatedOrdersById.set(order.id, null);
+          mutated = true;
         }
       }
     };
@@ -1498,10 +1594,10 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     processSideOrders(matchingLongs, true);
     processSideOrders(matchingShorts, false);
 
-    if (updatedOrdersById.size === 0) return;
+    if (!mutated && updatedOrdersById.size === 0) return;
 
     const finalOrders: PaperLimitOrder[] = [];
-    for (const o of ledger.openOrders) {
+    for (const o of working.openOrders) {
       if (!updatedOrdersById.has(o.id)) {
         finalOrders.push(o);
       } else {

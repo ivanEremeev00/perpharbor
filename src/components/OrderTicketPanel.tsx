@@ -53,7 +53,6 @@ export function OrderTicketPanel() {
   const prevCoinRef = useRef<string>(activeCoin);
 
   const market = markets[activeCoin];
-  const markPrice = market?.markPrice ?? 0;
   const maxLeverage = Math.min(50, market?.maxLeverage ?? 40);
   const szDecimals = market?.szDecimals ?? 4;
   const singleTierMaxNotionalUsd = market?.singleTierMaxNotionalUsd;
@@ -61,17 +60,15 @@ export function OrderTicketPanel() {
   const activeTopQuote = topQuote && topQuote.coin === activeCoin ? topQuote : null;
   const activeBook = orderBook && orderBook.coin === activeCoin ? orderBook : null;
 
-  // Executable top-of-book quotes (fall back to authoritative mark price when quote not yet loaded)
+  // Strictly observed executable quotes — NEVER fall back to markPrice (P1-05)
   const bestAsk =
     (activeTopQuote && activeTopQuote.bestAsk > 0 ? activeTopQuote.bestAsk : 0) ||
     (activeBook ? (activeBook.asks[0]?.price ?? 0) : 0) ||
-    market?.bestAsk ||
-    markPrice;
+    (market && market.bestAsk > 0 ? market.bestAsk : 0);
   const bestBid =
     (activeTopQuote && activeTopQuote.bestBid > 0 ? activeTopQuote.bestBid : 0) ||
     (activeBook ? (activeBook.bids[0]?.price ?? 0) : 0) ||
-    market?.bestBid ||
-    markPrice;
+    (market && market.bestBid > 0 ? market.bestBid : 0);
   const bestAskSize =
     activeTopQuote && activeTopQuote.bestAsk > 0
       ? activeTopQuote.bestAskSize
@@ -82,6 +79,7 @@ export function OrderTicketPanel() {
       : activeBook?.bids[0]?.size;
 
   const marketExecPrice = side === 'long' ? bestAsk : bestBid;
+  const missingExecutableSide = orderType === 'market' && marketExecPrice <= 0;
 
   // Clamp leverage when switching to lower-maxLeverage coin
   useEffect(() => {
@@ -202,7 +200,9 @@ export function OrderTicketPanel() {
         : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
     const effectiveExecPrice = crossingLimit ? marketExecPrice : quantizedLimit;
 
-    // If reducing an existing opposite-side position with low cash, allow sizing as % of existing position
+    // If reducing an existing opposite-side position with low cash, convert target coins
+    // using the EXACT same price basis submission divides by (limitPrice for Limit, quote for Market) (P2-05)
+    const usdPriceBasis = orderType === 'limit' ? quantizedLimit : effectiveExecPrice;
     if (
       (orderType === 'market' || crossingLimit) &&
       activePosition &&
@@ -210,8 +210,12 @@ export function OrderTicketPanel() {
       cashBalance < 1
     ) {
       const reduceCoins = (activePosition.sizeCoins * pct) / 100;
-      const reduceUsd = reduceCoins * effectiveExecPrice;
-      setSizeInput(sizeUnit === 'usd' ? reduceUsd.toFixed(2) : reduceCoins.toFixed(Math.min(6, szDecimals)));
+      const reduceUsd = reduceCoins * usdPriceBasis;
+      if (sizeUnit === 'usd') {
+        setSizeInput((Math.floor(reduceUsd * 1e6) / 1e6).toString());
+      } else {
+        setSizeInput(reduceCoins.toFixed(Math.min(6, szDecimals)));
+      }
       return;
     }
 
@@ -226,12 +230,10 @@ export function OrderTicketPanel() {
     });
 
     const targetCoins = (maxOrder.sizeCoins * pct) / 100;
-    // For limit orders, USD input represents coins * limitPrice (so requestedCoins === targetCoins)
-    const usdPriceBasis = orderType === 'limit' ? quantizedLimit : effectiveExecPrice;
     const targetUsd = targetCoins * usdPriceBasis;
 
     if (sizeUnit === 'usd') {
-      setSizeInput(targetUsd >= 1 ? (Math.floor(targetUsd * 100) / 100).toString() : '0');
+      setSizeInput(targetUsd >= 1 ? (Math.floor(targetUsd * 1e6) / 1e6).toString() : '0');
     } else {
       setSizeInput(targetCoins > 0 ? targetCoins.toFixed(Math.min(6, szDecimals)) : '0');
     }
@@ -624,7 +626,7 @@ export function OrderTicketPanel() {
         <button
           type="submit"
           data-testid="submit-order-btn"
-          disabled={isPaused || !preview.canAfford || !bracketValidation.valid}
+          disabled={isPaused || missingExecutableSide || !preview.canAfford || !bracketValidation.valid}
           className="w-full rounded py-2.5 text-xs font-bold tracking-wide transition-opacity disabled:cursor-not-allowed disabled:opacity-45"
           style={{
             backgroundColor: side === 'long' ? 'var(--long)' : 'var(--short)',
@@ -633,9 +635,11 @@ export function OrderTicketPanel() {
         >
           {isPaused
             ? 'Live Paper Paused (Outage)'
-            : preview.isReducingOnly
-              ? `Reduce ${activePosition?.side.toUpperCase()} ${activeCoin}`
-              : `${side === 'long' ? 'Long' : 'Short'} ${activeCoin} · ${orderType === 'market' ? 'Market' : 'Limit'}`}
+            : missingExecutableSide
+              ? `Waiting for ${side === 'long' ? 'Ask' : 'Bid'} Quote...`
+              : preview.isReducingOnly
+                ? `Reduce ${activePosition?.side.toUpperCase()} ${activeCoin}`
+                : `${side === 'long' ? 'Long' : 'Short'} ${activeCoin} · ${orderType === 'market' ? 'Market' : 'Limit'}`}
         </button>
 
         {feedback && (
