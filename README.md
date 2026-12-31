@@ -51,7 +51,7 @@ export const brandConfig: BrandConfig = {
   builderFeeBps: 0,         // 0..10 bps (0.00%..0.10%)
   defaultMarkets: ["BTC", "ETH", "SOL", "HYPE", "ARB", "SUI", "DOGE", "XRP"],
   ctaLabel: "White-Label",
-  ctaUrl: "https://tgharbor.fyi/services/hyperliquid-trading-bots/",
+  ctaUrl: "https://tgharbor.fyi/services/white-label-perp-dex-terminal/",
   githubUrl: "https://github.com/ivanEremeev00/perpharbor",
 };
 ```
