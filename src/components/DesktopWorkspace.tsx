@@ -15,7 +15,7 @@ import { BottomDockPanel } from './BottomDockPanel';
 import { ChartPanel } from './ChartPanel';
 import { OrderBookPanel } from './OrderBookPanel';
 import { OrderTicketPanel } from './OrderTicketPanel';
-import { LAYOUT_STORAGE_KEY, presetLayout, readSavedLayout, rebalanceSideColumns } from './workspaceLayout';
+import { includeSashGaps, LAYOUT_STORAGE_KEY, presetLayout, readSavedLayout, rebalanceSideColumns, WORKSPACE_GAP } from './workspaceLayout';
 import { bindWorkspaceDrag } from './workspaceDrag';
 
 const PANEL_COMPONENTS: Record<string, React.FC<IDockviewPanelProps>> = {
@@ -85,7 +85,7 @@ export function DesktopWorkspace() {
 
   const dockTheme: DockviewTheme = useMemo(() => ({
     name: 'perpharbor', className: 'dockview-theme-perpharbor',
-    colorScheme: THEMES[themeId].colorScheme, gap: 4,
+    colorScheme: THEMES[themeId].colorScheme, gap: WORKSPACE_GAP,
   }), [themeId]);
 
   useEffect(() => {
@@ -100,6 +100,7 @@ export function DesktopWorkspace() {
     try {
       const saved = readSavedLayout(localStorage.getItem(LAYOUT_STORAGE_KEY));
       if (saved) {
+        includeSashGaps(saved.grid.root);
         api.fromJSON(saved);
         restored = true;
       }
@@ -113,26 +114,37 @@ export function DesktopWorkspace() {
       } catch { /* The workspace remains usable with storage disabled. */ }
     };
     let frame = 0;
-    const rebalance = () => {
-      cancelAnimationFrame(frame);
+    let presetWidthsPending = false;
+    const scheduleSizing = (presetWidths: boolean) => {
+      // A resize observer and a drop can fire in the same frame. The drop wins.
+      presetWidthsPending ||= presetWidths;
+      if (frame) return;
       frame = requestAnimationFrame(() => {
-        rebalanceSideColumns(api);
+        frame = 0;
+        const sizing = presetWidthsPending ? 'preset' : 'preserve';
+        presetWidthsPending = false;
+        rebalanceSideColumns(api, sizing);
         persist();
       });
     };
+    // Dockview coalesces fromJSON's structure and geometry notifications in a
+    // microtask. Restoring a saved tree must not be interpreted as a fresh drop.
+    let restoring = restored;
+    queueMicrotask(() => { restoring = false; });
     const changes = api.onDidLayoutChange(({ reasons }) => {
-      if (reasons.has('structure')) rebalance();
+      if (reasons.has('structure')) scheduleSizing(!restoring);
       else persist();
     });
-    const resize = new ResizeObserver(rebalance);
+    const resize = new ResizeObserver(() => scheduleSizing(false));
     resize.observe(element);
     const unsubscribe = useLayoutStore.subscribe((next, prev) => {
       if (next.layoutActionNonce !== prev.layoutActionNonce) {
         applyPreset();
+        scheduleSizing(true);
         persist();
       }
     });
-    rebalance();
+    scheduleSizing(!restored);
     return () => {
       cancelAnimationFrame(frame);
       resize.disconnect();

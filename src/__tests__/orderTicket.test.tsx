@@ -4,6 +4,64 @@ import { OrderTicketPanel } from '../components/OrderTicketPanel';
 import { usePaperStore } from '../engine/paperStore';
 import { useMarketStore } from '../store/marketStore';
 
+function setupDogeAsks(topAsk: number) {
+  const now = Date.now();
+  usePaperStore.getState().resetAccount('live');
+  const quote = {
+    coin: 'DOGE',
+    bestBid: 0.19,
+    bestBidSize: 100,
+    bestAsk: topAsk,
+    bestAskSize: 2,
+    midPrice: (0.19 + topAsk) / 2,
+    spread: topAsk - 0.19,
+    spreadPct: 5,
+    timestamp: now,
+    receivedAt: now,
+    bidReceivedAt: now,
+    askReceivedAt: now,
+    source: 'l2' as const,
+  };
+  useMarketStore.setState({
+    feedMode: 'live',
+    effectiveFeed: 'live',
+    status: 'live',
+    activeCoin: 'DOGE',
+    markets: {
+      DOGE: {
+        coin: 'DOGE',
+        markPrice: topAsk,
+        midPrice: topAsk,
+        lastPrice: topAsk,
+        bestBid: 0.19,
+        bestAsk: topAsk,
+        prevDayPrice: 0.2,
+        change24hPct: 0,
+        fundingRate: 0,
+        openInterestUsd: 10_000_000,
+        volume24hUsd: 20_000_000,
+        maxLeverage: 10,
+        szDecimals: 0,
+        singleTierMaxNotionalUsd: 3_000_000,
+      },
+    },
+    orderBook: {
+      coin: 'DOGE',
+      bids: [{ price: 0.19, size: 100, total: 100, orders: 1 }],
+      asks: [
+        { price: topAsk, size: 2, total: 2, orders: 1 },
+        { price: 0.20042, size: 3, total: 5, orders: 1 },
+      ],
+      spread: topAsk - 0.19,
+      spreadPct: 5,
+      midPrice: (0.19 + topAsk) / 2,
+      timestamp: now,
+    },
+    topQuote: quote,
+    quotesByCoin: { DOGE: quote },
+  });
+}
+
 describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1-05, P2-05)', () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -489,65 +547,28 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
     expect(pct10Btn.getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('enables and fills two-ask Market buys at $1.00000 and $1.00002 while disabling $0.99998 (P2)', () => {
-    const setupDogeAsks = (topAsk: number) => {
-      const now = Date.now();
-      usePaperStore.getState().resetAccount('live');
-      const quote = {
-        coin: 'DOGE',
-        bestBid: 0.19,
-        bestBidSize: 100,
-        bestAsk: topAsk,
-        bestAskSize: 2,
-        midPrice: (0.19 + topAsk) / 2,
-        spread: topAsk - 0.19,
-        spreadPct: 5,
-        timestamp: now,
-        receivedAt: now,
-        bidReceivedAt: now,
-        askReceivedAt: now,
-        source: 'l2' as const,
-      };
-      useMarketStore.setState({
-        feedMode: 'live',
-        effectiveFeed: 'live',
-        status: 'live',
-        activeCoin: 'DOGE',
-        markets: {
-          DOGE: {
-            coin: 'DOGE',
-            markPrice: topAsk,
-            midPrice: topAsk,
-            lastPrice: topAsk,
-            bestBid: 0.19,
-            bestAsk: topAsk,
-            prevDayPrice: 0.2,
-            change24hPct: 0,
-            fundingRate: 0,
-            openInterestUsd: 10_000_000,
-            volume24hUsd: 20_000_000,
-            maxLeverage: 10,
-            szDecimals: 0,
-            singleTierMaxNotionalUsd: 3_000_000,
-          },
-        },
-        orderBook: {
-          coin: 'DOGE',
-          bids: [{ price: 0.19, size: 100, total: 100, orders: 1 }],
-          asks: [
-            { price: topAsk, size: 2, total: 2, orders: 1 },
-            { price: 0.20042, size: 3, total: 5, orders: 1 },
-          ],
-          spread: topAsk - 0.19,
-          spreadPct: 5,
-          midPrice: (0.19 + topAsk) / 2,
-          timestamp: now,
-        },
-        topQuote: quote,
-        quotesByCoin: { DOGE: quote },
-      });
-    };
+  it('checks multi-level Market brackets against the weighted entry and executes a valid bracket', () => {
+    setupDogeAsks(0.19937);
+    render(<OrderTicketPanel />);
+    fireEvent.change(screen.getByTestId('order-size-input'), { target: { value: '1.01' } });
+    fireEvent.click(screen.getByTestId('toggle-tpsl-btn'));
+    const submit = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
+    // The top ask is 0.19937, but buying the five available lots costs 0.20000 per lot.
+    fireEvent.change(screen.getByTestId('tp-price-input'), { target: { value: '0.1998' } });
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByTestId('bracket-validation-error').textContent).toContain('above entry price');
+    fireEvent.change(screen.getByTestId('tp-price-input'), { target: { value: '0.2' } });
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(screen.getByTestId('tp-price-input'), { target: { value: '0.201' } });
+    fireEvent.change(screen.getByTestId('sl-price-input'), { target: { value: '0.1998' } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    const position = usePaperStore.getState().positions.DOGE;
+    expect(position).toMatchObject({ sizeCoins: 5, tpPrice: 0.201, slPrice: 0.1998 });
+    expect(position?.entryPrice).toBeCloseTo(0.2, 12);
+  });
 
+  it('enables and fills two-ask Market buys at $1.00000 and $1.00002 while disabling $0.99998 (P2)', () => {
     // 1. 0.19936 -> 2*0.19936 + 3*0.20042 = $0.99998 -> submit button DISABLED
     setupDogeAsks(0.19936);
     const { rerender } = render(<OrderTicketPanel />);

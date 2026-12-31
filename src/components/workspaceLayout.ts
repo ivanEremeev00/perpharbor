@@ -1,6 +1,7 @@
 import { Orientation, type DockviewApi, type Position, type SerializedDockview } from 'dockview';
 import type { LayoutPresetId } from '../store/layoutStore';
 
+export const WORKSPACE_GAP = 4;
 export const LAYOUT_STORAGE_KEY = 'perpharbor.dockview.layout.v2';
 
 const titles = {
@@ -81,6 +82,17 @@ export function readSavedLayout(raw: string | null): SerializedDockview | null {
   }
 }
 
+// Dockview 8 serializes the visible pane sizes, but its deserializer expects
+// each child's share of the sash gaps to be included. Restore it once, on read.
+export function includeSashGaps(node: GridNode): void {
+  if (node.type !== 'branch' || !Array.isArray(node.data) || !node.data.length) return;
+  const share = WORKSPACE_GAP * (node.data.length - 1) / node.data.length;
+  for (const child of node.data) {
+    if (child.size !== undefined) child.size += share;
+    includeSashGaps(child);
+  }
+}
+
 // A void-header drag carries an entire group, with no panelId. Both it and a
 // single tab must pass the same Chart guard, including drops on another tab.
 export function dockPosition(position: Position, onHeader: boolean, sourceHasChart: boolean, targetHasChart: boolean): Position {
@@ -90,7 +102,21 @@ export function dockPosition(position: Position, onHeader: boolean, sourceHasCha
   return 'center';
 }
 
-export function rebalanceSideColumns(api: DockviewApi): void {
+type ColumnSizing = 'preserve' | 'preset';
+type SideColumn = { current: number; preferred: number };
+
+export function sideColumnTargets(columns: SideColumn[], chartWidth: number, sizing: ColumnSizing): number[] {
+  if (sizing === 'preset') return columns.map((col) => col.preferred);
+  const targets = columns.map(({ current, preferred }) => {
+    // At the narrow desktop breakpoint the Book preset itself is below 240px.
+    return current >= Math.min(240, preferred - WORKSPACE_GAP) && current <= 460 ? current : preferred;
+  });
+  const availableForChart = columns.reduce((width, col, i) => width + col.current - targets[i]!, chartWidth);
+  if (availableForChart >= 400) return targets;
+  return targets.map((width, i) => Math.min(width, columns[i]!.preferred));
+}
+
+export function rebalanceSideColumns(api: DockviewApi, sizing: ColumnSizing): void {
   const panel = api.getPanel('chart');
   if (!panel || !api.width) return;
   if (panel.group.panels.length > 1) {
@@ -110,18 +136,29 @@ export function rebalanceSideColumns(api: DockviewApi): void {
     columns.set(rect.left, { group, width: widths[id] });
   }
 
-  // A setSize on one sibling can grow another. Temporarily constrain all side
-  // columns together so the grid gives the spare width to Chart in any order.
+  // A setSize on one sibling can grow another. Pin the columns that need
+  // correction together so Chart takes the spare width in any panel order.
   const sides = [...columns.values()];
-  if (sides.every(({ group, width }) => Math.abs(group.width - width) <= 1)) return;
+  const sizes = sides.map(({ group, width }) => ({ current: group.width, preferred: width }));
+  const targets = sideColumnTargets(sizes, chart.width, sizing);
+  const resize = sizes.map(({ current }, i) => Math.abs(current - targets[i]!) > 1);
+  if (!resize.some(Boolean)) return;
   const previous = sides.map(({ group }) => ({
     minimumWidth: group.minimumWidth,
     maximumWidth: group.maximumWidth,
   }));
   try {
-    for (const { group, width } of sides) {
-      group.api.setConstraints({ minimumWidth: width, maximumWidth: width });
-    }
+    sides.forEach(({ group }, i) => {
+      if (resize[i]) {
+        const width = targets[i]!;
+        group.api.setConstraints({ minimumWidth: width, maximumWidth: width });
+      }
+    });
+    // setSize takes a visible width. Once the outliers are pinned, the other
+    // column can recover its exact sash position even if a sibling moved it.
+    sides.forEach(({ group }, i) => {
+      if (!resize[i]) group.api.setSize({ width: sizes[i]!.current });
+    });
   } finally {
     sides.forEach(({ group }, index) => group.api.setConstraints(previous[index]!));
   }

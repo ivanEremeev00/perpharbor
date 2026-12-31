@@ -1339,7 +1339,6 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     let remainingCoins = requestedCoins;
     let filledCoinsTotal = 0;
     let filledNotionalTotal = 0;
-    let lastError: string | undefined;
 
     for (const slice of plannedFills) {
       const { next, result } = executeFillOnLedger(working, {
@@ -1354,17 +1353,19 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         orderType: 'market',
         exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
         builderFeeBps: safeBuilderBps,
-        tpPrice: quantizedTp,
-        slPrice: quantizedSl,
+        // Attach the requested brackets once the final position entry is known.
+        tpPrice: null,
+        slPrice: null,
         skipMinNotionalCheck: true,
       });
 
       if (!result.ok) {
-        lastError = result.error;
         if (filledCoinsTotal === 0) return result;
         break;
       }
 
+      // A dust reversal may only close the old position. Count the recorded fill.
+      const fill = next.tradeHistory[0]!;
       working = {
         ...next,
         consumedQuotes: withRecordedConsumedLiquidity(
@@ -1372,20 +1373,28 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           input.coin,
           quoteSide,
           effectiveQuoteTs,
-          slice.price,
-          slice.coins,
+          fill.price,
+          fill.sizeCoins,
           szDecimals,
         ),
       };
-      remainingCoins = subtractSizeCoins(remainingCoins, slice.coins, szDecimals);
-      filledCoinsTotal = addSizeCoins(filledCoinsTotal, slice.coins, szDecimals);
-      filledNotionalTotal += slice.coins * slice.price;
+      remainingCoins = subtractSizeCoins(remainingCoins, fill.sizeCoins, szDecimals);
+      filledCoinsTotal = addSizeCoins(filledCoinsTotal, fill.sizeCoins, szDecimals);
+      filledNotionalTotal += fill.notionalUsd;
     }
 
-    if (filledCoinsTotal === 0) {
-      return {
-        ok: false,
-        error: lastError ?? 'No remaining executable liquidity at current snapshot — waiting for newer quote',
+    if (!isAtLeastMinNotionalUsd(filledNotionalTotal)) {
+      return { ok: false, error: 'Minimum quantized order size is $1.00' };
+    }
+
+    const position = working.positions[input.coin];
+    if (position?.side === input.side && (quantizedTp !== null || quantizedSl !== null)) {
+      const brackets = validateBracketPrices(input.side, position.entryPrice, quantizedTp, quantizedSl);
+      if (!brackets.valid) return { ok: false, error: brackets.error };
+      working.positions[input.coin] = {
+        ...position,
+        tpPrice: quantizedTp ?? position.tpPrice,
+        slPrice: quantizedSl ?? position.slPrice,
       };
     }
 

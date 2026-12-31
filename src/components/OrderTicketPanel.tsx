@@ -336,6 +336,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   // Live inline TP/SL bracket validation (P1-08)
   const parsedTp = tpInput.trim() ? parseFloat(tpInput) : null;
   const parsedSl = slInput.trim() ? parseFloat(slInput) : null;
+  const bracketEntry = preview.entryPrice > 0 ? preview.entryPrice : executionPrice;
   const bracketValidation = useMemo(() => {
     if (parsedTp === null && parsedSl === null) return { valid: true };
     if (parsedTp !== null && (!Number.isFinite(parsedTp) || parsedTp <= 0)) {
@@ -344,9 +345,9 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     if (parsedSl !== null && (!Number.isFinite(parsedSl) || parsedSl <= 0)) {
       return { valid: false, error: 'Stop Loss must be a positive price' };
     }
-    if (executionPrice <= 0) return { valid: true };
-    return validateBracketPrices(side, executionPrice, parsedTp, parsedSl);
-  }, [side, executionPrice, parsedTp, parsedSl]);
+    if (bracketEntry <= 0) return { valid: true };
+    return validateBracketPrices(side, bracketEntry, parsedTp, parsedSl);
+  }, [side, bracketEntry, parsedTp, parsedSl]);
 
   const totalEquity = useMemo(() => {
     let eq = cashBalance;

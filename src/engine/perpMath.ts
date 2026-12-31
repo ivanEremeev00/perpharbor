@@ -387,14 +387,17 @@ export function validateBracketPrices(
     return { valid: false, error: 'Waiting for valid reference price' };
   }
 
+  // A weighted decimal entry can land a few floating-point units either side
+  // of the exact trigger. Equality must still fail the strict bracket check.
+  const rounding = 4 * Number.EPSILON * effectiveEntry;
   if (tpPrice !== null) {
     if (!isFinitePositive(tpPrice)) {
       return { valid: false, error: 'Take Profit must be a positive price' };
     }
-    if (side === 'long' && tpPrice <= effectiveEntry) {
+    if (side === 'long' && tpPrice - effectiveEntry <= rounding) {
       return { valid: false, error: 'Long Take Profit must be above entry price' };
     }
-    if (side === 'short' && tpPrice >= effectiveEntry) {
+    if (side === 'short' && effectiveEntry - tpPrice <= rounding) {
       return { valid: false, error: 'Short Take Profit must be below entry price' };
     }
   }
@@ -403,10 +406,10 @@ export function validateBracketPrices(
     if (!isFinitePositive(slPrice)) {
       return { valid: false, error: 'Stop Loss must be a positive price' };
     }
-    if (side === 'long' && slPrice >= effectiveEntry) {
+    if (side === 'long' && effectiveEntry - slPrice <= rounding) {
       return { valid: false, error: 'Long Stop Loss must be below entry price' };
     }
-    if (side === 'short' && slPrice <= effectiveEntry) {
+    if (side === 'short' && slPrice - effectiveEntry <= rounding) {
       return { valid: false, error: 'Short Stop Loss must be above entry price' };
     }
   }

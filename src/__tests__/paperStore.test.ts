@@ -1282,6 +1282,60 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(10);
   });
 
+  it('rolls back a sub-dollar first fill if the second ask exceeds the remaining margin', () => {
+    usePaperStore.setState((s) => ({
+      cashBalance: 0.10,
+      accounts: { ...s.accounts, live: { ...s.accounts.live, cashBalance: 0.10 } },
+    }));
+    const before = structuredClone(usePaperStore.getState().accounts.live);
+    const persisted = localStorage.getItem(PAPER_STORAGE_KEY);
+    const result = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE', side: 'long', leverage: 5, szDecimals: 0, sizeUsd: 1.01, builderFeeBps: 0,
+      executionPrice: 0.19937, executableSize: 2, quoteTimestamp: 99000, bookTimestamp: 99000,
+      oppositeBookLevels: [{ price: 0.19937, size: 2 }, { price: 0.20042, size: 3 }],
+    });
+    expect(result).toMatchObject({ ok: false, error: 'Minimum quantized order size is $1.00' });
+    expect(usePaperStore.getState().accounts.live).toEqual(before);
+    expect(usePaperStore.getState().tradeHistory).toHaveLength(0);
+    expect(localStorage.getItem(PAPER_STORAGE_KEY)).toBe(persisted);
+  });
+
+  it('discards all fills when the requested Market take profit is below the final weighted entry', () => {
+    const before = structuredClone(usePaperStore.getState().accounts.live);
+    const result = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE', side: 'long', leverage: 5, szDecimals: 0, sizeUsd: 1.01, builderFeeBps: 0,
+      executionPrice: 0.19937, executableSize: 2, quoteTimestamp: 99000, bookTimestamp: 99000,
+      oppositeBookLevels: [{ price: 0.19937, size: 2 }, { price: 0.20042, size: 3 }], tpPrice: 0.1998,
+    });
+    expect(result).toMatchObject({ ok: false, error: 'Long Take Profit must be above entry price' });
+    expect(usePaperStore.getState().accounts.live).toEqual(before);
+  });
+
+  it('commits a partial Market sweep worth exactly one dollar when the next slice fails', () => {
+    usePaperStore.setState((s) => ({
+      cashBalance: 0.22,
+      accounts: { ...s.accounts, live: { ...s.accounts.live, cashBalance: 0.22 } },
+    }));
+    const result = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE', side: 'long', leverage: 5, szDecimals: 0, sizeUsd: 2.5, builderFeeBps: 0,
+      executionPrice: 0.5, executableSize: 2, quoteTimestamp: 99000, bookTimestamp: 99000,
+      oppositeBookLevels: [{ price: 0.5, size: 2 }, { price: 0.55, size: 3 }],
+    });
+    expect(result).toMatchObject({ ok: true, filledSize: 2, filledNotionalUsd: 1 });
+    expect(usePaperStore.getState().tradeHistory).toHaveLength(1);
+    expect(usePaperStore.getState().tradeHistory[0]?.feeUsd).toBeCloseTo(0.00045, 10);
+  });
+
+  it('excludes an unfilled dust reversal from the Market minimum', () => {
+    const { placeMarketOrder } = usePaperStore.getState();
+    const base = { coin: 'DOGE', leverage: 5, szDecimals: 0, builderFeeBps: 0 };
+    expect(placeMarketOrder({ ...base, side: 'short', sizeUsd: 1.5, executionPrice: 1.5 }).ok).toBe(true);
+    const before = structuredClone(usePaperStore.getState().accounts.live);
+    // The first coin closes the short for $0.60, the second is too small to open a long.
+    expect(placeMarketOrder({ ...base, side: 'long', sizeUsd: 1.2, executionPrice: 0.6 }).ok).toBe(false);
+    expect(usePaperStore.getState().accounts.live).toEqual(before);
+  });
+
   it('enforces inclusive $1.00 aggregate Market BUY minimum across two asks (0.99998 reject, 1.00000 fill, 1.00002 fill) (P2)', () => {
     const T = 99_000;
 
