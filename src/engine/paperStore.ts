@@ -123,10 +123,16 @@ export interface PlaceMarketOrderInput {
   builderFeeBps: number;
   tpPrice?: number | null;
   slPrice?: number | null;
-  /** Exchange observation timestamp of the executable quote (P1-08) */
+  /** Explicit top-of-book available size on the executed side (0 means zero liquidity) (P1-14) */
+  executableSize?: number;
+  /** Exchange observation timestamp of the executable quote (P1-08, P1-14) */
   quoteTimestamp?: number;
   /** Local receipt timestamp of the executable quote side (P1-08) */
   quoteReceivedAt?: number;
+  /** Timestamp of oppositeBookLevels L2 snapshot (P1-14) */
+  bookTimestamp?: number;
+  /** Optional L2 depth levels on the opposite side for remaining-liquidity market sweeps (P1-14) */
+  oppositeBookLevels?: readonly BookLiquidityLevel[];
   feed?: FeedMode;
 }
 
@@ -1168,9 +1174,18 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
     }
 
+    // Reconcile BBO quote vs L2 book snapshot timestamps identically to crossing Limits (P1-14)
+    const bboIsNewerThanBook =
+      typeof input.quoteTimestamp === 'number' &&
+      typeof input.bookTimestamp === 'number' &&
+      input.quoteTimestamp > input.bookTimestamp;
+    const effectiveQuoteTs = bboIsNewerThanBook
+      ? input.quoteTimestamp
+      : (input.bookTimestamp ?? input.quoteTimestamp);
+
     // Re-validate quote exchange observation age and receipt age at submission time (P1-08)
     const nowMs = Date.now();
-    if (!isQuoteTimestampFreshForExecution(input.quoteTimestamp, nowMs)) {
+    if (!isQuoteTimestampFreshForExecution(effectiveQuoteTs, nowMs)) {
       return { ok: false, error: 'Executable quote expired — waiting for fresh quote' };
     }
     if (
@@ -1186,51 +1201,120 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const szDecimals = isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4;
     const tp = sanitizeNullablePrice(input.tpPrice);
     const sl = sanitizeNullablePrice(input.slPrice);
-    const sizeCoins = isFinitePositive(input.executionPrice)
+    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals) : null;
+    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
+    const requestedCoins = isFinitePositive(input.executionPrice)
       ? quantizeSize(input.sizeUsd / input.executionPrice, szDecimals)
       : 0;
 
-    const ledger = s.accounts[feed];
+    if (!isFinitePositive(input.executionPrice) || requestedCoins <= 0 || requestedCoins * input.executionPrice < 1) {
+      return { ok: false, error: 'Minimum quantized order size is $1.00' };
+    }
+
+    let working = s.accounts[feed];
     const quoteSide: 'bid' | 'ask' = input.side === 'long' ? 'ask' : 'bid';
+
     // Reject manual Market order against any snapshot older than the persisted side timestamp (P1-14)
-    if (isSnapshotStaleForSide(ledger.consumedQuotes, input.coin, quoteSide, input.quoteTimestamp)) {
+    if (isSnapshotStaleForSide(working.consumedQuotes, input.coin, quoteSide, effectiveQuoteTs)) {
       return { ok: false, error: 'Executable quote is older than last filled snapshot — waiting for newer quote' };
     }
 
-    const { next, result } = executeFillOnLedger(ledger, {
-      coin: input.coin,
-      side: input.side,
-      sizeCoins,
-      leverage: input.leverage,
-      maxLeverage,
-      szDecimals,
-      singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
-      executionPrice: input.executionPrice,
-      orderType: 'market',
-      exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
-      builderFeeBps: clampBuilderFeeBps(input.builderFeeBps),
-      tpPrice: tp !== null ? quantizePrice(tp, szDecimals) : null,
-      slPrice: sl !== null ? quantizePrice(sl, szDecimals) : null,
-    });
+    // Apply the EXACT SAME remaining per-price liquidity sweep as crossing Limits (P1-14)
+    let eligibleLevels: BookLiquidityLevel[];
+    if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
+      eligibleLevels = input.oppositeBookLevels
+        .filter((lvl) => isFinitePositive(lvl.price) && lvl.size > 0)
+        .map((lvl) => ({
+          ...lvl,
+          size: getRemainingObservedLiquidity(
+            working.consumedQuotes,
+            input.coin,
+            quoteSide,
+            effectiveQuoteTs,
+            lvl.price,
+            lvl.size,
+            szDecimals,
+          ),
+        }))
+        .filter((lvl) => lvl.size > 0);
+    } else if (typeof input.executableSize === 'number') {
+      const avail = getRemainingObservedLiquidity(
+        working.consumedQuotes,
+        input.coin,
+        quoteSide,
+        effectiveQuoteTs,
+        input.executionPrice,
+        input.executableSize,
+        szDecimals,
+      );
+      eligibleLevels = avail > 0 ? [{ price: input.executionPrice, size: avail }] : [];
+    } else {
+      eligibleLevels = [{ price: input.executionPrice, size: requestedCoins }];
+    }
 
-    if (result.ok) {
-      const updatedLedger: PaperAccountLedger = {
+    if (eligibleLevels.length === 0) {
+      return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
+    }
+
+    const safeBuilderBps = clampBuilderFeeBps(input.builderFeeBps);
+    let remainingCoins = requestedCoins;
+    let filledCoinsTotal = 0;
+    let lastError: string | undefined;
+
+    for (const level of eligibleLevels) {
+      if (remainingCoins <= 0) break;
+      const fillCoins = quantizeSize(Math.min(remainingCoins, level.size), szDecimals);
+      if (fillCoins <= 0 || fillCoins * level.price < 1) continue;
+
+      const { next, result } = executeFillOnLedger(working, {
+        coin: input.coin,
+        side: input.side,
+        sizeCoins: fillCoins,
+        leverage: input.leverage,
+        maxLeverage,
+        szDecimals,
+        singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
+        executionPrice: level.price,
+        orderType: 'market',
+        exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+        builderFeeBps: safeBuilderBps,
+        tpPrice: quantizedTp,
+        slPrice: quantizedSl,
+      });
+
+      if (!result.ok) {
+        lastError = result.error;
+        if (filledCoinsTotal === 0) return result;
+        break;
+      }
+
+      working = {
         ...next,
         consumedQuotes: withRecordedConsumedLiquidity(
           next.consumedQuotes,
           input.coin,
           quoteSide,
-          input.quoteTimestamp,
-          input.executionPrice,
-          sizeCoins,
+          effectiveQuoteTs,
+          level.price,
+          fillCoins,
           szDecimals,
         ),
       };
-      const nextAccounts = { ...s.accounts, [feed]: updatedLedger };
-      set(projectActive(s.activeFeed, nextAccounts));
-      savePaperAccounts(nextAccounts);
+      remainingCoins = subtractSizeCoins(remainingCoins, fillCoins, szDecimals);
+      filledCoinsTotal = addSizeCoins(filledCoinsTotal, fillCoins, szDecimals);
     }
-    return result;
+
+    if (filledCoinsTotal === 0) {
+      return {
+        ok: false,
+        error: lastError ?? 'No remaining executable liquidity at current snapshot — waiting for newer quote',
+      };
+    }
+
+    const nextAccounts = { ...s.accounts, [feed]: working };
+    set(projectActive(s.activeFeed, nextAccounts));
+    savePaperAccounts(nextAccounts);
+    return { ok: true };
   },
 
   placeLimitOrder: (input) => {

@@ -875,4 +875,126 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     // Aggregate immediate fills MUST stop strictly at 4 on sell side too (never 6!)
     expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(4);
   });
+
+  it('rejects manual Market buy/sell after Limit exhausts all observed depth at T, including after reload, and executes on T+1 (P1-14)', () => {
+    const T = 90_000;
+
+    // 1. Buy side: ask book (2@100, 2@101) at T -> 4-coin crossing Limit fills all 4
+    const buyLimit = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 101,
+      sizeUsd: 404,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 99,
+      executableAsk: 100,
+      executableAskSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 101, size: 2 },
+      ],
+    });
+    expect(buyLimit.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    const buyCashBeforeMkt = usePaperStore.getState().cashBalance;
+    const buyHistoryBeforeMkt = usePaperStore.getState().tradeHistory.length;
+
+    // Subsequent 2-coin Market buy at SAME timestamp T -> MUST reject with 0 coins, 0 fees, 0 fills!
+    const exhaustedBuyMkt = usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: 200,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 101, size: 2 },
+      ],
+    });
+    expect(exhaustedBuyMkt.ok).toBe(false);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().cashBalance).toBe(buyCashBeforeMkt);
+    expect(usePaperStore.getState().tradeHistory.length).toBe(buyHistoryBeforeMkt);
+
+    // 2. Sell side after reload: bids (2@101, 2@100) at T -> 4-coin crossing Sell Limit fills all 4
+    const sellLimit = usePaperStore.getState().placeLimitOrder({
+      coin: 'ETH',
+      side: 'short',
+      limitPrice: 100,
+      sizeUsd: 400,
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 101,
+      executableAsk: 102,
+      executableBidSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 101, size: 2 },
+        { price: 100, size: 2 },
+      ],
+    });
+    expect(sellLimit.ok).toBe(true);
+    expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(4);
+    const sellCashBeforeReload = usePaperStore.getState().cashBalance;
+    const sellHistoryBeforeReload = usePaperStore.getState().tradeHistory.length;
+
+    // Reload from localStorage & replay identical T snapshot -> 2-coin Market sell MUST reject (0 coins/fees/fills)
+    usePaperStore.getState().reloadFromStorage();
+    const exhaustedSellMkt = usePaperStore.getState().placeMarketOrder({
+      coin: 'ETH',
+      side: 'short',
+      sizeUsd: 202,
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      executionPrice: 101,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 101, size: 2 },
+        { price: 100, size: 2 },
+      ],
+    });
+    expect(exhaustedSellMkt.ok).toBe(false);
+    expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().cashBalance).toBe(sellCashBeforeReload);
+    expect(usePaperStore.getState().tradeHistory.length).toBe(sellHistoryBeforeReload);
+
+    // Replenishment at T+1 executes cleanly!
+    const replenishedSellMkt = usePaperStore.getState().placeMarketOrder({
+      coin: 'ETH',
+      side: 'short',
+      sizeUsd: 202,
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      executionPrice: 101,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T + 1,
+      bookTimestamp: T + 1,
+      oppositeBookLevels: [
+        { price: 101, size: 2 },
+        { price: 100, size: 2 },
+      ],
+    });
+    expect(replenishedSellMkt.ok).toBe(true);
+    expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(6);
+  });
 });

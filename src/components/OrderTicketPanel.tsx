@@ -412,6 +412,15 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     );
     const submitMarketExecPrice = side === 'long' ? liveQuotes.bestAsk : liveQuotes.bestBid;
     const submitQuoteReceivedAt = side === 'long' ? liveQuotes.askReceivedAt : liveQuotes.bidReceivedAt;
+    const submitBookFresh =
+      liveQuotes.activeBook !== null &&
+      isExchangeTimestampFresh(liveQuotes.activeBook.timestamp, submitNowMs, QUOTE_FRESHNESS_MS);
+    const oppositeBookLevels =
+      liveQuotes.activeBook && submitBookFresh
+        ? side === 'long'
+          ? liveQuotes.activeBook.asks.map((l) => ({ price: l.price, size: l.size }))
+          : liveQuotes.activeBook.bids.map((l) => ({ price: l.price, size: l.size }))
+        : undefined;
 
     if (orderType === 'market') {
       if (submitMarketExecPrice <= 0) {
@@ -433,8 +442,11 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         builderFeeBps,
         tpPrice: parsedTp,
         slPrice: parsedSl,
-        quoteTimestamp: liveQuotes.effectiveSnapshotTs,
+        executableSize: side === 'long' ? liveQuotes.bestAskSize : liveQuotes.bestBidSize,
+        quoteTimestamp: liveQuotes.quoteTimestamp,
         quoteReceivedAt: submitQuoteReceivedAt,
+        bookTimestamp: submitBookFresh ? liveQuotes.bookTimestamp : undefined,
+        oppositeBookLevels,
       });
       if (!res.ok) {
         setFeedback({ kind: 'err', text: res.error ?? 'Order rejected' });
@@ -448,15 +460,6 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     }
 
     const limPx = parseFloat(limitPriceInput);
-    const submitBookFresh =
-      liveQuotes.activeBook !== null &&
-      isExchangeTimestampFresh(liveQuotes.activeBook.timestamp, submitNowMs, QUOTE_FRESHNESS_MS);
-    const oppositeBookLevels =
-      liveQuotes.activeBook && submitBookFresh
-        ? side === 'long'
-          ? liveQuotes.activeBook.asks.map((l) => ({ price: l.price, size: l.size }))
-          : liveQuotes.activeBook.bids.map((l) => ({ price: l.price, size: l.size }))
-        : undefined;
 
     const res = placeLimitOrder({
       coin: activeCoin,
