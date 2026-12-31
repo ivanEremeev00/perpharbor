@@ -997,4 +997,218 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(replenishedSellMkt.ok).toBe(true);
     expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(6);
   });
+
+  it('gives BBO precedence over conflicting L2 at equal timestamps for price and size on both sides (P1)', () => {
+    const T = 95_000;
+
+    // 1. Buy price conflict at equal timestamp T: L2 ask 50,000 replaced by BBO ask 50,002
+    const buyConflict = usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: 500.02, // 0.01 BTC @ 50,002
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 5,
+      executionPrice: 50_002,
+      builderFeeBps: 0,
+      executableSize: 0.5,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 50_000, size: 1 },
+        { price: 50_005, size: 2 },
+      ],
+    });
+    expect(buyConflict.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC?.entryPrice).toBe(50_002);
+    expect(buyConflict.avgFillPrice).toBe(50_002);
+
+    // 2. Sell price conflict at equal timestamp T: L2 bid 50,000 replaced by BBO bid 49,998
+    const sellConflict = usePaperStore.getState().placeMarketOrder({
+      coin: 'ETH',
+      side: 'short',
+      sizeUsd: 499.98, // 0.01 ETH @ 49,998
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      executionPrice: 49_998,
+      builderFeeBps: 0,
+      executableSize: 0.5,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 50_000, size: 1 },
+        { price: 49_995, size: 2 },
+      ],
+    });
+    expect(sellConflict.ok).toBe(true);
+    expect(usePaperStore.getState().positions.ETH?.entryPrice).toBe(49_998);
+    expect(sellConflict.avgFillPrice).toBe(49_998);
+
+    // 3. Size-only conflict at equal timestamp T: L2 ask 2@100 reduced by BBO to 1@100 (+ deeper 2@101)
+    const sizeConflict = usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'long',
+      sizeUsd: 200, // 2 SOL
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      executableSize: 1, // BBO reduced size from 2 -> 1!
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 101, size: 2 },
+      ],
+    });
+    expect(sizeConflict.ok).toBe(true);
+    // MUST fill 1@100 + 1@101 (avg 100.5), NEVER 2@100!
+    expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(2);
+    expect(sizeConflict.avgFillPrice).toBeCloseTo(100.5, 6);
+  });
+
+  it('applies $1 minimum to aggregate order notional across sub-$1 DOGE levels (P2-1)', () => {
+    const T = 96_000;
+    // 5 @ 0.15000 ($0.75) + 5 @ 0.15001 ($0.75005) = $1.50005 aggregate >= $1
+    const mkt = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'long',
+      sizeUsd: 1.5,
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.15,
+      builderFeeBps: 0,
+      executableSize: 5,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 0.15, size: 5 },
+        { price: 0.15001, size: 5 },
+      ],
+    });
+    expect(mkt.ok).toBe(true);
+    expect(mkt.filledSize).toBe(10);
+    expect(mkt.requestedSize).toBe(10);
+    expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(10);
+    expect(mkt.filledNotionalUsd).toBeCloseTo(1.50005, 6);
+
+    // Same for crossing Limit on a fresh timestamp T+1
+    const lim = usePaperStore.getState().placeLimitOrder({
+      coin: 'DOGE',
+      side: 'long',
+      limitPrice: 0.15001,
+      sizeUsd: 1.5001,
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      builderFeeBps: 0,
+      executableBid: 0.1499,
+      executableAsk: 0.15,
+      executableAskSize: 5,
+      quoteTimestamp: T + 1,
+      bookTimestamp: T + 1,
+      oppositeBookLevels: [
+        { price: 0.15, size: 5 },
+        { price: 0.15001, size: 5 },
+      ],
+    });
+    expect(lim.ok).toBe(true);
+    expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(20);
+  });
+
+  it('returns accurate weighted-average price and distinguishes 4/4, 4/10 partial, and level-2-only Market confirmations (P2-2)', () => {
+    const T = 97_000;
+    const book = [
+      { price: 100, size: 2 },
+      { price: 101, size: 2 },
+    ];
+
+    // 1. Full 4/4 fill across 2@100 + 2@101 -> avg 100.5, no partial fraction
+    const full = usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: 400, // 4 coins
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: book,
+    });
+    expect(full.ok).toBe(true);
+    expect(full.filledSize).toBe(4);
+    expect(full.requestedSize).toBe(4);
+    expect(full.avgFillPrice).toBeCloseTo(100.5, 6);
+    expect(full.message).toContain('Filled LONG BTC');
+    expect(full.message).toContain('$100.5');
+    expect(full.message).not.toContain('4 / 4');
+
+    // 2. Partial 4/10 fill across 2@100 + 2@101 on T+1 -> reports 4 / 10 @ $100.5
+    const partial = usePaperStore.getState().placeMarketOrder({
+      coin: 'ETH',
+      side: 'long',
+      sizeUsd: 1_000, // 10 coins requested, only 4 available
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T + 1,
+      bookTimestamp: T + 1,
+      oppositeBookLevels: book,
+    });
+    expect(partial.ok).toBe(true);
+    expect(partial.filledSize).toBe(4);
+    expect(partial.requestedSize).toBe(10);
+    expect(partial.avgFillPrice).toBeCloseTo(100.5, 6);
+    expect(partial.message).toContain('4 / 10 ETH');
+    expect(partial.message).toContain('$100.5');
+
+    // 3. Level 0 (2@100) consumed by Limit -> subsequent 2-coin Market fills entirely at 101 and confirms $101!
+    const consumeTop = usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 200,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 0,
+      executableBid: 99,
+      executableAsk: 100,
+      executableAskSize: 2,
+      quoteTimestamp: T + 2,
+      bookTimestamp: T + 2,
+      oppositeBookLevels: book,
+    });
+    expect(consumeTop.ok).toBe(true);
+
+    const lvl2Only = usePaperStore.getState().placeMarketOrder({
+      coin: 'SOL',
+      side: 'long',
+      sizeUsd: 200, // 2 coins
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      executionPrice: 100,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T + 2,
+      bookTimestamp: T + 2,
+      oppositeBookLevels: book,
+    });
+    expect(lvl2Only.ok).toBe(true);
+    expect(lvl2Only.filledSize).toBe(2);
+    expect(lvl2Only.requestedSize).toBe(2);
+    expect(lvl2Only.avgFillPrice).toBeCloseTo(101, 6);
+    expect(lvl2Only.message).toContain('$101');
+    expect(lvl2Only.message).not.toContain('$100');
+  });
 });

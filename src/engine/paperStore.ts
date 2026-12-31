@@ -10,6 +10,7 @@ import {
   DEFAULT_EXCHANGE_MAKER_FEE_BPS,
   DEFAULT_EXCHANGE_TAKER_FEE_BPS,
   DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD,
+  formatPrice,
   isLimitOrderMarketable,
   quantizePrice,
   quantizeSize,
@@ -169,6 +170,10 @@ export interface ActionResult {
   ok: boolean;
   error?: string;
   message?: string;
+  filledSize?: number;
+  requestedSize?: number;
+  filledNotionalUsd?: number;
+  avgFillPrice?: number;
 }
 
 export interface PendingLimitSelection {
@@ -562,6 +567,8 @@ function executeFillOnLedger(
     slPrice: number | null;
     prefundedAmount?: number;
     explicitAction?: FillAction;
+    /** Skip per-fill $1 minimum when aggregate multi-level order notional already passed >= $1 (P2-1) */
+    skipMinNotionalCheck?: boolean;
   },
 ): { next: PaperAccountLedger; result: ActionResult } {
   const {
@@ -584,7 +591,7 @@ function executeFillOnLedger(
   if (!isFinitePositive(executionPrice)) {
     return { next: ledger, result: { ok: false, error: 'Waiting for live market price' } };
   }
-  if (quantizedCoins <= 0 || sizeUsd < 1) {
+  if (quantizedCoins <= 0 || (!params.skipMinNotionalCheck && sizeUsd < 1)) {
     return { next: ledger, result: { ok: false, error: 'Minimum quantized order size is $1.00' } };
   }
 
@@ -1044,6 +1051,82 @@ function isSnapshotStaleForSide(
   return prior !== undefined && snapshotTs < prior.timestamp;
 }
 
+/**
+ * Reconciles top-of-book BBO vs L2 book levels before sweeping (P1):
+ * - BBO newer than L2: use only the BBO top level.
+ * - BBO === L2 timestamp: give BBO precedence if price or size differs from levels[0],
+ *   keeping only deeper L2 levels strictly worse than BBO price (or replacing levels[0] size).
+ * - Identical BBO & L2: preserve the full multi-level ladder.
+ */
+function reconcileObservedLevels(params: {
+  side: Side;
+  topQuotePrice: number;
+  topQuoteSize?: number;
+  quoteTimestamp?: number;
+  bookTimestamp?: number;
+  oppositeBookLevels?: readonly BookLiquidityLevel[];
+  requestedCoins: number;
+}): { levels: BookLiquidityLevel[]; effectiveQuoteTs: number | undefined } {
+  const {
+    side,
+    topQuotePrice,
+    topQuoteSize,
+    quoteTimestamp,
+    bookTimestamp,
+    oppositeBookLevels,
+    requestedCoins,
+  } = params;
+
+  const hasQuoteTs = typeof quoteTimestamp === 'number' && Number.isFinite(quoteTimestamp) && quoteTimestamp > 0;
+  const hasBookTs = typeof bookTimestamp === 'number' && Number.isFinite(bookTimestamp) && bookTimestamp > 0;
+  const bboIsNewerThanBook = hasQuoteTs && hasBookTs && quoteTimestamp > bookTimestamp;
+  const equalTs = hasQuoteTs && hasBookTs && quoteTimestamp === bookTimestamp;
+  const effectiveQuoteTs = bboIsNewerThanBook
+    ? quoteTimestamp
+    : (bookTimestamp ?? quoteTimestamp);
+
+  if (bboIsNewerThanBook || oppositeBookLevels === undefined) {
+    if (!isFinitePositive(topQuotePrice)) {
+      return { levels: [], effectiveQuoteTs };
+    }
+    if (typeof topQuoteSize === 'number') {
+      return {
+        levels: topQuoteSize > 0 ? [{ price: topQuotePrice, size: topQuoteSize }] : [],
+        effectiveQuoteTs,
+      };
+    }
+    return {
+      levels: [{ price: topQuotePrice, size: requestedCoins }],
+      effectiveQuoteTs,
+    };
+  }
+
+  const cleanBook = oppositeBookLevels.filter((lvl) => isFinitePositive(lvl.price) && lvl.size > 0);
+
+  if (equalTs && isFinitePositive(topQuotePrice)) {
+    const first = cleanBook[0];
+    if (first && first.price === topQuotePrice) {
+      if (typeof topQuoteSize === 'number' && topQuoteSize !== first.size) {
+        const rest = cleanBook.slice(1);
+        const reconciled = topQuoteSize > 0 ? [{ price: topQuotePrice, size: topQuoteSize }, ...rest] : rest;
+        return { levels: reconciled, effectiveQuoteTs };
+      }
+      return { levels: cleanBook, effectiveQuoteTs };
+    }
+
+    // Equal timestamp with price disagreement: BBO takes precedence; never book a replaced better L2 price!
+    const topSize = typeof topQuoteSize === 'number' ? topQuoteSize : requestedCoins;
+    const strictlyWorse = cleanBook.filter((lvl) =>
+      side === 'long' ? lvl.price > topQuotePrice : lvl.price < topQuotePrice,
+    );
+    const reconciled =
+      topSize > 0 ? [{ price: topQuotePrice, size: topSize }, ...strictlyWorse] : strictlyWorse;
+    return { levels: reconciled, effectiveQuoteTs };
+  }
+
+  return { levels: cleanBook, effectiveQuoteTs };
+}
+
 function getRemainingObservedLiquidity(
   consumedQuotes: Record<string, ConsumedQuoteEntry>,
   coin: string,
@@ -1174,14 +1257,26 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
     }
 
-    // Reconcile BBO quote vs L2 book snapshot timestamps identically to crossing Limits (P1-14)
-    const bboIsNewerThanBook =
-      typeof input.quoteTimestamp === 'number' &&
-      typeof input.bookTimestamp === 'number' &&
-      input.quoteTimestamp > input.bookTimestamp;
-    const effectiveQuoteTs = bboIsNewerThanBook
-      ? input.quoteTimestamp
-      : (input.bookTimestamp ?? input.quoteTimestamp);
+    const maxLeverage = isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40;
+    const szDecimals = isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4;
+    const tp = sanitizeNullablePrice(input.tpPrice);
+    const sl = sanitizeNullablePrice(input.slPrice);
+    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals) : null;
+    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
+    const requestedCoins = isFinitePositive(input.executionPrice)
+      ? quantizeSize(input.sizeUsd / input.executionPrice, szDecimals)
+      : 0;
+
+    // Reconcile BBO quote vs L2 book snapshot (including equal-timestamp conflicts) (P1, P1-14)
+    const { levels: reconciledLevels, effectiveQuoteTs } = reconcileObservedLevels({
+      side: input.side,
+      topQuotePrice: input.executionPrice,
+      topQuoteSize: input.executableSize,
+      quoteTimestamp: input.quoteTimestamp,
+      bookTimestamp: input.bookTimestamp,
+      oppositeBookLevels: input.oppositeBookLevels,
+      requestedCoins,
+    });
 
     // Re-validate quote exchange observation age and receipt age at submission time (P1-08)
     const nowMs = Date.now();
@@ -1197,16 +1292,6 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Executable quote expired — waiting for fresh quote' };
     }
 
-    const maxLeverage = isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40;
-    const szDecimals = isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4;
-    const tp = sanitizeNullablePrice(input.tpPrice);
-    const sl = sanitizeNullablePrice(input.slPrice);
-    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals) : null;
-    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
-    const requestedCoins = isFinitePositive(input.executionPrice)
-      ? quantizeSize(input.sizeUsd / input.executionPrice, szDecimals)
-      : 0;
-
     if (!isFinitePositive(input.executionPrice) || requestedCoins <= 0 || requestedCoins * input.executionPrice < 1) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
@@ -1219,67 +1304,68 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Executable quote is older than last filled snapshot — waiting for newer quote' };
     }
 
-    // Apply the EXACT SAME remaining per-price liquidity sweep as crossing Limits (P1-14)
-    let eligibleLevels: BookLiquidityLevel[];
-    if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
-      eligibleLevels = input.oppositeBookLevels
-        .filter((lvl) => isFinitePositive(lvl.price) && lvl.size > 0)
-        .map((lvl) => ({
-          ...lvl,
-          size: getRemainingObservedLiquidity(
-            working.consumedQuotes,
-            input.coin,
-            quoteSide,
-            effectiveQuoteTs,
-            lvl.price,
-            lvl.size,
-            szDecimals,
-          ),
-        }))
-        .filter((lvl) => lvl.size > 0);
-    } else if (typeof input.executableSize === 'number') {
-      const avail = getRemainingObservedLiquidity(
-        working.consumedQuotes,
-        input.coin,
-        quoteSide,
-        effectiveQuoteTs,
-        input.executionPrice,
-        input.executableSize,
-        szDecimals,
-      );
-      eligibleLevels = avail > 0 ? [{ price: input.executionPrice, size: avail }] : [];
-    } else {
-      eligibleLevels = [{ price: input.executionPrice, size: requestedCoins }];
-    }
+    // Apply the shared remaining per-price liquidity filter to every reconciled level (P1-14)
+    const eligibleLevels = reconciledLevels
+      .map((lvl) => ({
+        ...lvl,
+        size: getRemainingObservedLiquidity(
+          working.consumedQuotes,
+          input.coin,
+          quoteSide,
+          effectiveQuoteTs,
+          lvl.price,
+          lvl.size,
+          szDecimals,
+        ),
+      }))
+      .filter((lvl) => lvl.size > 0);
 
     if (eligibleLevels.length === 0) {
       return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
     }
 
+    // Plan constituent lot fills and enforce the $1 minimum at the AGGREGATE executable order level (P2-1)
+    const plannedFills: { price: number; coins: number }[] = [];
+    let planRemaining = requestedCoins;
+    let plannedNotionalUsd = 0;
+    for (const level of eligibleLevels) {
+      if (planRemaining <= 0) break;
+      const sliceCoins = quantizeSize(Math.min(planRemaining, level.size), szDecimals);
+      if (sliceCoins <= 0) continue;
+      plannedFills.push({ price: level.price, coins: sliceCoins });
+      plannedNotionalUsd += sliceCoins * level.price;
+      planRemaining = subtractSizeCoins(planRemaining, sliceCoins, szDecimals);
+    }
+
+    if (plannedFills.length === 0) {
+      return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
+    }
+    if (plannedNotionalUsd < 1) {
+      return { ok: false, error: 'Minimum quantized order size is $1.00' };
+    }
+
     const safeBuilderBps = clampBuilderFeeBps(input.builderFeeBps);
     let remainingCoins = requestedCoins;
     let filledCoinsTotal = 0;
+    let filledNotionalTotal = 0;
     let lastError: string | undefined;
 
-    for (const level of eligibleLevels) {
-      if (remainingCoins <= 0) break;
-      const fillCoins = quantizeSize(Math.min(remainingCoins, level.size), szDecimals);
-      if (fillCoins <= 0 || fillCoins * level.price < 1) continue;
-
+    for (const slice of plannedFills) {
       const { next, result } = executeFillOnLedger(working, {
         coin: input.coin,
         side: input.side,
-        sizeCoins: fillCoins,
+        sizeCoins: slice.coins,
         leverage: input.leverage,
         maxLeverage,
         szDecimals,
         singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
-        executionPrice: level.price,
+        executionPrice: slice.price,
         orderType: 'market',
         exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
         builderFeeBps: safeBuilderBps,
         tpPrice: quantizedTp,
         slPrice: quantizedSl,
+        skipMinNotionalCheck: true,
       });
 
       if (!result.ok) {
@@ -1295,13 +1381,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           input.coin,
           quoteSide,
           effectiveQuoteTs,
-          level.price,
-          fillCoins,
+          slice.price,
+          slice.coins,
           szDecimals,
         ),
       };
-      remainingCoins = subtractSizeCoins(remainingCoins, fillCoins, szDecimals);
-      filledCoinsTotal = addSizeCoins(filledCoinsTotal, fillCoins, szDecimals);
+      remainingCoins = subtractSizeCoins(remainingCoins, slice.coins, szDecimals);
+      filledCoinsTotal = addSizeCoins(filledCoinsTotal, slice.coins, szDecimals);
+      filledNotionalTotal += slice.coins * slice.price;
     }
 
     if (filledCoinsTotal === 0) {
@@ -1311,10 +1398,23 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       };
     }
 
+    const avgFillPrice = filledNotionalTotal / filledCoinsTotal;
+    const isPartial = remainingCoins > 0;
+    const message = isPartial
+      ? `Filled ${filledCoinsTotal} / ${requestedCoins} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals)}`
+      : `Filled ${input.side.toUpperCase()} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals)}`;
+
     const nextAccounts = { ...s.accounts, [feed]: working };
     set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts);
-    return { ok: true };
+    return {
+      ok: true,
+      message,
+      filledSize: filledCoinsTotal,
+      requestedSize: requestedCoins,
+      filledNotionalUsd: filledNotionalTotal,
+      avgFillPrice,
+    };
   },
 
   placeLimitOrder: (input) => {
@@ -1386,28 +1486,27 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     let working = s.accounts[feed];
 
     if (isMarketable) {
-      // Reconcile L2 book snapshot vs newer BBO quote timestamps (P1-14):
-      // If BBO is strictly newer than the last L2 snapshot, NEVER sweep stale L2 levels!
-      const bboIsNewerThanBook =
-        typeof input.quoteTimestamp === 'number' &&
-        typeof input.bookTimestamp === 'number' &&
-        input.quoteTimestamp > input.bookTimestamp;
-
+      // Reconcile L2 book snapshot vs BBO quote (including equal-timestamp conflicts) (P1, P1-14)
       const explicitTopSize =
         input.side === 'long' ? input.executableAskSize : input.executableBidSize;
-
-      let eligibleLevels: BookLiquidityLevel[];
-      const effectiveQuoteTs = bboIsNewerThanBook
-        ? input.quoteTimestamp
-        : (input.bookTimestamp ?? input.quoteTimestamp);
+      const { levels: reconciledLevels, effectiveQuoteTs } = reconcileObservedLevels({
+        side: input.side,
+        topQuotePrice: execPrice,
+        topQuoteSize: explicitTopSize,
+        quoteTimestamp: input.quoteTimestamp,
+        bookTimestamp: input.bookTimestamp,
+        oppositeBookLevels: input.oppositeBookLevels,
+        requestedCoins,
+      });
       const quoteSide: 'bid' | 'ask' = input.side === 'long' ? 'ask' : 'bid';
 
+      let eligibleLevels: BookLiquidityLevel[];
       if (isSnapshotStaleForSide(working.consumedQuotes, input.coin, quoteSide, effectiveQuoteTs)) {
         // Stale snapshot (< persisted side timestamp): ZERO immediate fills across EVERY depth level (P1-14)
         eligibleLevels = [];
-      } else if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
-        // Apply unified per-price consumed liquidity guard to EVERY eligible depth level (P1-14)
-        eligibleLevels = input.oppositeBookLevels
+      } else {
+        // Filter reconciled levels by limit price & apply unified per-price consumed liquidity guard (P1-14)
+        eligibleLevels = reconciledLevels
           .filter(
             (lvl) =>
               lvl.size > 0 &&
@@ -1426,20 +1525,6 @@ export const usePaperStore = create<PaperState>((set, get) => ({
             ),
           }))
           .filter((lvl) => lvl.size > 0);
-      } else if (typeof explicitTopSize === 'number') {
-        // Explicit 0 size fills 0 coins (never falls back to unlimited!) (P1-14)
-        const avail = getRemainingObservedLiquidity(
-          working.consumedQuotes,
-          input.coin,
-          quoteSide,
-          effectiveQuoteTs,
-          execPrice,
-          explicitTopSize,
-          szDecimals,
-        );
-        eligibleLevels = avail > 0 ? [{ price: execPrice, size: avail }] : [];
-      } else {
-        eligibleLevels = [{ price: execPrice, size: requestedCoins }];
       }
 
       // Validate brackets against the worst marketable execution price (best quote)
@@ -1449,28 +1534,36 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         return { ok: false, error: bracketCheck.error };
       }
 
+      // Plan constituent lot fills so aggregate >= $1 orders can sweep sub-$1 level slices cleanly (P2-1)
+      const plannedFills: { price: number; coins: number }[] = [];
+      let planRemaining = requestedCoins;
+      for (const level of eligibleLevels) {
+        if (planRemaining <= 0) break;
+        const sliceCoins = quantizeSize(Math.min(planRemaining, level.size), szDecimals);
+        if (sliceCoins <= 0) continue;
+        plannedFills.push({ price: level.price, coins: sliceCoins });
+        planRemaining = subtractSizeCoins(planRemaining, sliceCoins, szDecimals);
+      }
+
       let remainingCoins = requestedCoins;
       let filledCoinsTotal = 0;
 
-      for (const level of eligibleLevels) {
-        if (remainingCoins <= 0) break;
-        const fillCoins = quantizeSize(Math.min(remainingCoins, level.size), szDecimals);
-        if (fillCoins <= 0 || fillCoins * level.price < 1) continue;
-
+      for (const slice of plannedFills) {
         const { next, result } = executeFillOnLedger(working, {
           coin: input.coin,
           side: input.side,
-          sizeCoins: fillCoins,
+          sizeCoins: slice.coins,
           leverage,
           maxLeverage,
           szDecimals,
           singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
-          executionPrice: level.price,
+          executionPrice: slice.price,
           orderType: 'market', // Marketable limit crosses the spread -> taker fee!
           exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
           builderFeeBps,
           tpPrice: quantizedTp,
           slPrice: quantizedSl,
+          skipMinNotionalCheck: true,
         });
         if (!result.ok) {
           if (filledCoinsTotal === 0) return result;
@@ -1485,14 +1578,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
             input.coin,
             quoteSide,
             effectiveQuoteTs,
-            level.price,
-            fillCoins,
+            slice.price,
+            slice.coins,
             szDecimals,
           ),
         };
         // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333) (P2-02)
-        remainingCoins = subtractSizeCoins(remainingCoins, fillCoins, szDecimals);
-        filledCoinsTotal = addSizeCoins(filledCoinsTotal, fillCoins, szDecimals);
+        remainingCoins = subtractSizeCoins(remainingCoins, slice.coins, szDecimals);
+        filledCoinsTotal = addSizeCoins(filledCoinsTotal, slice.coins, szDecimals);
       }
 
       // Rest any unfilled residual on the book ONLY if it passes margin, bracket, and tier checks

@@ -453,7 +453,9 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       } else {
         setFeedback({
           kind: 'ok',
-          text: `Filled ${side.toUpperCase()} ${activeCoin} @ $${formatPrice(submitMarketExecPrice, szDecimals)}`,
+          text:
+            res.message ??
+            `Filled ${side.toUpperCase()} ${activeCoin} @ $${formatPrice(res.avgFillPrice ?? submitMarketExecPrice, szDecimals)}`,
         });
       }
       return;
