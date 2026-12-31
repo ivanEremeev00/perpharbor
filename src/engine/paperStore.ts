@@ -11,11 +11,14 @@ import {
   DEFAULT_EXCHANGE_TAKER_FEE_BPS,
   DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD,
   formatPrice,
+  isAtLeastMinNotionalUsd,
   isLimitOrderMarketable,
+  MIN_NOTIONAL_SCALE,
   quantizePrice,
   quantizeSize,
   settleIsolatedClose,
   subtractSizeCoins,
+  toScaledNotional,
   validateBracketPrices,
   type OrderType,
   type Side,
@@ -199,17 +202,6 @@ const VALID_ACTIONS = new Set<string>([
   'sl',
   'liquidation',
 ]);
-
-const MIN_NOTIONAL_SCALE = 1e8; // 8-decimal fixed scale: 1e8 === $1.00 exact
-
-function toScaledNotional(notionalUsd: number): number {
-  if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) return 0;
-  return Math.round(notionalUsd * MIN_NOTIONAL_SCALE);
-}
-
-function isAtLeastMinNotionalUsd(notionalUsd: number): boolean {
-  return toScaledNotional(notionalUsd) >= MIN_NOTIONAL_SCALE;
-}
 
 function makeEmptyLedger(): PaperAccountLedger {
   return {
@@ -1069,7 +1061,7 @@ function isSnapshotStaleForSide(
  *   keeping only deeper L2 levels strictly worse than BBO price (or replacing levels[0] size).
  * - Identical BBO & L2: preserve the full multi-level ladder.
  */
-function reconcileObservedLevels(params: {
+export function reconcileObservedLevels(params: {
   side: Side;
   topQuotePrice: number;
   topQuoteSize?: number;
@@ -1303,11 +1295,9 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Executable quote expired — waiting for fresh quote' };
     }
 
-    if (
-      !isFinitePositive(input.executionPrice) ||
-      requestedCoins <= 0 ||
-      !isAtLeastMinNotionalUsd(requestedCoins * input.executionPrice)
-    ) {
+    // Validate price & lot count before sweeping; enforce the inclusive $1.00 minimum
+    // on the actual multi-level executable aggregate notional below (P2)
+    if (!isFinitePositive(input.executionPrice) || requestedCoins <= 0) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
 

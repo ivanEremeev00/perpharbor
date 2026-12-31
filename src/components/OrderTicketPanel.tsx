@@ -16,7 +16,7 @@ import {
   type OrderType,
   type Side,
 } from '../engine/perpMath';
-import { usePaperStore } from '../engine/paperStore';
+import { reconcileObservedLevels, usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
 import type { MarketTicker, OrderBookSnapshot, TopQuote } from '../adapters';
@@ -185,10 +185,22 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
 
   const effectiveTopQuote =
     (topQuote && topQuote.coin === activeCoin ? topQuote : quotesByCoin[activeCoin]) ?? null;
+  const resolvedQuotes = resolveFreshExecutableQuotes(
+    activeCoin,
+    effectiveTopQuote,
+    orderBook,
+    market,
+    Date.now(),
+  );
   const {
     bestAsk,
     bestBid,
-  } = resolveFreshExecutableQuotes(activeCoin, effectiveTopQuote, orderBook, market, Date.now());
+    bestAskSize,
+    bestBidSize,
+    activeBook: previewActiveBook,
+    quoteTimestamp: previewQuoteTs,
+    bookTimestamp: previewBookTs,
+  } = resolvedQuotes;
 
   const marketExecPrice = side === 'long' ? bestAsk : bestBid;
   const missingExecutableSide = orderType === 'market' && marketExecPrice <= 0;
@@ -253,6 +265,45 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
 
   const activePosition = positions[activeCoin] ?? null;
 
+  // Compute reconciled executable opposite-side depth for Market preview so multi-level
+  // buy/sell orders crossing $1.00 at level 2 match paperStore's exact sweep minimum (P2)
+  const previewExecutableLevels = useMemo(() => {
+    if (orderType !== 'market' || marketExecPrice <= 0) return undefined;
+    const nowMs = Date.now();
+    const bookFresh =
+      previewActiveBook !== null &&
+      isExchangeTimestampFresh(previewActiveBook.timestamp, nowMs, QUOTE_FRESHNESS_MS);
+    const oppositeBookLevels =
+      previewActiveBook && bookFresh
+        ? side === 'long'
+          ? previewActiveBook.asks.map((l) => ({ price: l.price, size: l.size }))
+          : previewActiveBook.bids.map((l) => ({ price: l.price, size: l.size }))
+        : undefined;
+    const requestedCoins =
+      sizeUsd > 0 && marketExecPrice > 0 ? quantizeSize(sizeUsd / marketExecPrice, szDecimals) : 0;
+    const { levels } = reconcileObservedLevels({
+      side,
+      topQuotePrice: marketExecPrice,
+      topQuoteSize: side === 'long' ? bestAskSize : bestBidSize,
+      quoteTimestamp: previewQuoteTs,
+      bookTimestamp: bookFresh ? previewBookTs : undefined,
+      oppositeBookLevels,
+      requestedCoins,
+    });
+    return levels;
+  }, [
+    orderType,
+    side,
+    marketExecPrice,
+    bestAskSize,
+    bestBidSize,
+    previewActiveBook,
+    previewQuoteTs,
+    previewBookTs,
+    sizeUsd,
+    szDecimals,
+  ]);
+
   const preview = useMemo(
     () =>
       calcOrderPreview({
@@ -265,6 +316,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         executionPrice,
         executableBid: bestBid,
         executableAsk: bestAsk,
+        executableLevels: previewExecutableLevels,
         builderFeeBps,
         availableEquity: cashBalance,
         singleTierMaxNotionalUsd,
@@ -280,6 +332,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       executionPrice,
       bestBid,
       bestAsk,
+      previewExecutableLevels,
       builderFeeBps,
       cashBalance,
       singleTierMaxNotionalUsd,
@@ -430,10 +483,14 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         });
         return;
       }
+      const submitSizeUsd =
+        sizeUnit === 'coin'
+          ? (parseFloat(sizeInput) > 0 ? parseFloat(sizeInput) * submitMarketExecPrice : 0)
+          : sizeUsd;
       const res = placeMarketOrder({
         coin: activeCoin,
         side,
-        sizeUsd: preview.notionalUsd,
+        sizeUsd: submitSizeUsd,
         leverage,
         maxLeverage,
         szDecimals,

@@ -19,6 +19,17 @@ export interface FeeBreakdown {
   totalBps: number;
 }
 
+export const MIN_NOTIONAL_SCALE = 1e8; // 8-decimal fixed scale: 1e8 === $1.00 exact
+
+export function toScaledNotional(notionalUsd: number): number {
+  if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) return 0;
+  return Math.round(notionalUsd * MIN_NOTIONAL_SCALE);
+}
+
+export function isAtLeastMinNotionalUsd(notionalUsd: number): boolean {
+  return toScaledNotional(notionalUsd) >= MIN_NOTIONAL_SCALE;
+}
+
 export interface OrderPreviewInput {
   side: Side;
   orderType: OrderType;
@@ -30,6 +41,8 @@ export interface OrderPreviewInput {
   /** Executable quotes for unified limit marketability classification (P2-05) */
   executableBid?: number;
   executableAsk?: number;
+  /** Reconciled opposite-side executable depth for multi-level Market preview & $1 min (P2) */
+  executableLevels?: readonly { price: number; size: number }[];
   builderFeeBps: number;
   availableEquity: number;
   singleTierMaxNotionalUsd?: number | null;
@@ -459,8 +472,46 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const rawSizeUsd = isFinitePositive(input.sizeUsd) ? input.sizeUsd : 0;
   // For limit orders, requested coins derive from limitPrice just like placeLimitOrder
   const coinRefPrice = input.orderType === 'limit' ? quantizedLimit : effectivePrice;
-  const sizeCoins = coinRefPrice > 0 ? quantizeSize(rawSizeUsd / coinRefPrice, szDecimals) : 0;
-  const notionalUsd = sizeCoins * effectivePrice;
+  const requestedCoins = coinRefPrice > 0 ? quantizeSize(rawSizeUsd / coinRefPrice, szDecimals) : 0;
+
+  // For Market orders with observed depth levels, compute the true multi-level executable
+  // notional & VWAP at 8-decimal integer precision so buys/sells crossing two levels match submission (P2)
+  let sizeCoins = requestedCoins;
+  let notionalUsd = sizeCoins * effectivePrice;
+  let previewExecPrice = effectivePrice;
+  let meetsMinNotional = isAtLeastMinNotionalUsd(notionalUsd);
+
+  if (
+    input.orderType === 'market' &&
+    requestedCoins > 0 &&
+    input.executableLevels &&
+    input.executableLevels.length > 0
+  ) {
+    let rem = requestedCoins;
+    let sweptCoins = 0;
+    let sweptNotionalUsd = 0;
+    let sweptNotionalScaled = 0;
+    for (const lvl of input.executableLevels) {
+      if (rem <= 0) break;
+      if (!isFinitePositive(lvl.price) || !isFinitePositive(lvl.size)) continue;
+      const slice = quantizeSize(Math.min(rem, lvl.size), szDecimals);
+      if (slice <= 0) continue;
+      sweptCoins = addSizeCoins(sweptCoins, slice, szDecimals);
+      sweptNotionalUsd += slice * lvl.price;
+      sweptNotionalScaled += toScaledNotional(slice * lvl.price);
+      rem = subtractSizeCoins(rem, slice, szDecimals);
+    }
+    if (sweptCoins > 0) {
+      sizeCoins = sweptCoins;
+      notionalUsd = sweptNotionalUsd;
+      previewExecPrice = sweptNotionalUsd / sweptCoins;
+      meetsMinNotional = sweptNotionalScaled >= MIN_NOTIONAL_SCALE;
+    } else {
+      sizeCoins = 0;
+      notionalUsd = 0;
+      meetsMinNotional = false;
+    }
+  }
 
   const exchangeBps =
     input.orderType === 'limit' && !isMarketableLimit
@@ -489,7 +540,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
       side: existing.side,
       closedSizeCoins: closeCoins,
       entryPrice: existing.entryPrice,
-      exitPrice: effectivePrice,
+      exitPrice: previewExecPrice,
       marginReleased: releasedMargin,
       exchangeFeeBps: exchangeBps,
       builderFeeBps: input.builderFeeBps,
@@ -509,7 +560,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
             })
           : 0;
       return {
-        entryPrice: effectivePrice,
+        entryPrice: previewExecPrice,
         sizeCoins,
         notionalUsd,
         marginRequired: 0,
@@ -519,24 +570,24 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
         isMarketableLimit,
         isReducingOnly: true,
         exceedsSingleTierLimit: false,
-        canAfford: notionalUsd >= 1 && effectivePrice > 0,
+        canAfford: meetsMinNotional && previewExecPrice > 0,
       };
     }
 
-    const flipNotional = flipCoins * effectivePrice;
+    const flipNotional = flipCoins * previewExecPrice;
     const exceedsTier = flipNotional > tierCap + 1e-6;
     const flipMargin = calcInitialMargin(flipNotional, leverage);
     const flipFees = calcFeeBreakdown(flipNotional, exchangeBps, input.builderFeeBps);
     const postCloseCash = available + settlement.returnedToCash;
     const estLiq = calcIsolatedLiquidationPrice({
       side: input.side,
-      entryPrice: effectivePrice,
+      entryPrice: previewExecPrice,
       sizeCoins: flipCoins,
       isolatedMargin: flipMargin,
       maxLeverage,
     });
     return {
-      entryPrice: effectivePrice,
+      entryPrice: previewExecPrice,
       sizeCoins,
       notionalUsd,
       marginRequired: flipMargin,
@@ -548,24 +599,24 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
       exceedsSingleTierLimit: exceedsTier,
       canAfford:
         !exceedsTier &&
-        notionalUsd >= 1 &&
-        effectivePrice > 0 &&
+        meetsMinNotional &&
+        previewExecPrice > 0 &&
         flipMargin + flipFees.totalFee <= postCloseCash + 1e-6,
     };
   }
 
   const sameSideExistingNotional =
-    existing && existing.side === input.side ? existing.sizeCoins * effectivePrice : 0;
+    existing && existing.side === input.side ? existing.sizeCoins * previewExecPrice : 0;
   const projectedNotional = sameSideExistingNotional + notionalUsd;
   const exceedsTier = projectedNotional > tierCap + 1e-6;
 
   const marginRequired = calcInitialMargin(notionalUsd, leverage);
   const totalCost = marginRequired + fees.totalFee;
   const estLiquidationPrice =
-    sizeCoins > 0 && effectivePrice > 0
+    sizeCoins > 0 && previewExecPrice > 0
       ? calcIsolatedLiquidationPrice({
           side: input.side,
-          entryPrice: effectivePrice,
+          entryPrice: previewExecPrice,
           sizeCoins,
           isolatedMargin: marginRequired,
           maxLeverage,
@@ -573,7 +624,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
       : 0;
 
   return {
-    entryPrice: effectivePrice,
+    entryPrice: previewExecPrice,
     sizeCoins,
     notionalUsd,
     marginRequired,
@@ -583,7 +634,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
     isMarketableLimit,
     isReducingOnly: false,
     exceedsSingleTierLimit: exceedsTier,
-    canAfford: !exceedsTier && notionalUsd >= 1 && effectivePrice > 0 && totalCost <= available + 1e-6,
+    canAfford: !exceedsTier && meetsMinNotional && previewExecPrice > 0 && totalCost <= available + 1e-6,
   };
 }
 

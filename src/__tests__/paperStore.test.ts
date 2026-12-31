@@ -1281,4 +1281,84 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(aboveMin.filledSize).toBe(5);
     expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(10);
   });
+
+  it('enforces inclusive $1.00 aggregate Market BUY minimum across two asks (0.99998 reject, 1.00000 fill, 1.00002 fill) (P2)', () => {
+    const T = 99_000;
+
+    // 1. Buy 5 DOGE lifting 2 @ 0.19936 + 3 @ 0.20042 = $0.99998 -> REJECTED (0 fills, 0 fees)
+    const buyBelow = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'long',
+      sizeUsd: 1.01, // floor(1.01 / 0.19936) = 5 DOGE
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.19936,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 0.19936, size: 2 },
+        { price: 0.20042, size: 3 },
+      ],
+    });
+    expect(buyBelow.ok).toBe(false);
+    expect(usePaperStore.getState().positions.DOGE).toBeUndefined();
+    expect(usePaperStore.getState().tradeHistory).toHaveLength(0);
+
+    // 2. Buy 5 DOGE lifting 2 @ 0.19937 + 3 @ 0.20042 = $1.00000 (5*0.19937 = $0.99685 < $1) -> FILLS cleanly!
+    const buyExact = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'long',
+      sizeUsd: 1.01, // 5 DOGE
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.19937,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T + 1,
+      bookTimestamp: T + 1,
+      oppositeBookLevels: [
+        { price: 0.19937, size: 2 },
+        { price: 0.20042, size: 3 },
+      ],
+    });
+    expect(buyExact.ok).toBe(true);
+    expect(buyExact.filledSize).toBe(5);
+    expect(buyExact.filledNotionalUsd).toBeCloseTo(1.0, 8);
+    expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(5);
+    const exactFees = usePaperStore
+      .getState()
+      .tradeHistory.reduce((acc, f) => acc + f.feeUsd, 0);
+    expect(exactFees).toBeCloseTo(0.00045, 9);
+
+    // 3. Buy 5 DOGE lifting 2 @ 0.19938 + 3 @ 0.20042 = $1.00002 -> FILLS cleanly!
+    usePaperStore.getState().resetAccount('live');
+    const buyAbove = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'long',
+      sizeUsd: 1.01, // 5 DOGE
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.19938,
+      builderFeeBps: 0,
+      executableSize: 2,
+      quoteTimestamp: T + 2,
+      bookTimestamp: T + 2,
+      oppositeBookLevels: [
+        { price: 0.19938, size: 2 },
+        { price: 0.20042, size: 3 },
+      ],
+    });
+    expect(buyAbove.ok).toBe(true);
+    expect(buyAbove.filledSize).toBe(5);
+    expect(buyAbove.filledNotionalUsd).toBeCloseTo(1.00002, 8);
+    const aboveFees = usePaperStore
+      .getState()
+      .tradeHistory.reduce((acc, f) => acc + f.feeUsd, 0);
+    expect(aboveFees).toBeCloseTo(0.000450009, 9);
+  });
 });
