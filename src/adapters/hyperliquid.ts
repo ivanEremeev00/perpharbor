@@ -646,7 +646,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.candleAbort = controller;
 
     const stepMs = TIMEFRAME_SECONDS[timeframe] * 1000;
-    const endTime = Date.now();
+    const fetchStartedAt = Date.now();
+    const endTime = fetchStartedAt;
     const startTime = endTime - stepMs * 180;
 
     try {
@@ -670,7 +671,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       }
       const candles = parseCandleSnapshot(json);
       if (candles.length > 0) {
-        this.callbacks.onCandlesSnapshot(coin, timeframe, candles);
+        // Pass actual fetch start boundary so reconnect backfills refresh older cached WS bars (P2-07)
+        this.callbacks.onCandlesSnapshot(coin, timeframe, candles, fetchStartedAt);
         return true;
       }
       return false;
@@ -826,12 +828,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
 
       const markQuoteFreshIfActive = (quoteCoin: string, quote: TopQuote) => {
         const nowMs = Date.now();
-        const prevTs = this.maxQuoteExchangeTsByCoin.get(quoteCoin) ?? 0;
-        // Enforce monotonic exchange timestamp so an older L2 never overwrites a newer BBO (P1-14)
-        if (quote.timestamp >= prevTs) {
-          this.maxQuoteExchangeTsByCoin.set(quoteCoin, quote.timestamp);
-          this.callbacks?.onTopQuote({ ...quote, receivedAt: nowMs });
-        }
+        // Transition to 'live' BEFORE dispatching the first quote so persisted resting orders
+        // after reload match on the very first eligible ask/bid frame (P1-14 Fix A)
         if (quoteCoin === this.activeCoin && (quote.bestBid > 0 || quote.bestAsk > 0)) {
           this.lastExecutableQuoteAt = nowMs;
           if (!receivedExecutableQuoteOnSocket) {
@@ -840,6 +838,17 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
             this.reconnectAttempts = 0;
             this.callbacks?.onStatus('live');
           }
+        }
+        const prevTs = this.maxQuoteExchangeTsByCoin.get(quoteCoin) ?? 0;
+        // Enforce monotonic exchange timestamp so an older L2 never overwrites a newer BBO (P1-14)
+        if (quote.timestamp >= prevTs) {
+          this.maxQuoteExchangeTsByCoin.set(quoteCoin, quote.timestamp);
+          this.callbacks?.onTopQuote({
+            ...quote,
+            receivedAt: nowMs,
+            bidReceivedAt: quote.bestBid > 0 ? nowMs : 0,
+            askReceivedAt: quote.bestAsk > 0 ? nowMs : 0,
+          });
         }
       };
 

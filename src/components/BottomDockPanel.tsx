@@ -9,7 +9,7 @@ import {
 } from '../engine/perpMath';
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
-import { useMarketStore } from '../store/marketStore';
+import { QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
 
 type DockTab = 'positions' | 'orders' | 'history';
 
@@ -57,19 +57,21 @@ export function BottomDockPanel() {
 
   const isPaused = activeFeed === 'live' && liveExecutionPaused;
 
-  // Strictly observed executable quotes — NEVER substitute markPrice (P1-05)
+  // Strictly observed fresh executable quotes — NEVER substitute markPrice and respect withdrawn/expired sides (P1-05, P1-08)
   const getExecQuotes = (coin: string) => {
-    const m = markets[coin];
-    const q = quotesByCoin[coin];
-    const bid =
-      (topQuote && topQuote.coin === coin && topQuote.bestBid > 0 ? topQuote.bestBid : 0) ||
-      (q && q.bestBid > 0 ? q.bestBid : 0) ||
-      (m && m.bestBid > 0 ? m.bestBid : 0);
-    const ask =
-      (topQuote && topQuote.coin === coin && topQuote.bestAsk > 0 ? topQuote.bestAsk : 0) ||
-      (q && q.bestAsk > 0 ? q.bestAsk : 0) ||
-      (m && m.bestAsk > 0 ? m.bestAsk : 0);
-    return { bid, ask };
+    const q = topQuote && topQuote.coin === coin ? topQuote : quotesByCoin[coin];
+    if (q) {
+      const nowMs = Date.now();
+      const bidTs = q.bidReceivedAt ?? q.receivedAt ?? 0;
+      const askTs = q.askReceivedAt ?? q.receivedAt ?? 0;
+      const bidFresh = q.bestBid > 0 && (bidTs === 0 || nowMs - bidTs <= QUOTE_FRESHNESS_MS);
+      const askFresh = q.bestAsk > 0 && (askTs === 0 || nowMs - askTs <= QUOTE_FRESHNESS_MS);
+      return {
+        bid: bidFresh ? q.bestBid : 0,
+        ask: askFresh ? q.bestAsk : 0,
+      };
+    }
+    return { bid: 0, ask: 0 };
   };
 
   return (
@@ -308,6 +310,8 @@ export function BottomDockPanel() {
                                   closeExec,
                                   reverseOpenExec,
                                   builderFeeBps,
+                                  undefined,
+                                  markets[pos.coin]?.singleTierMaxNotionalUsd,
                                 );
                                 setActionFeedback({
                                   kind: res.ok ? 'ok' : 'err',

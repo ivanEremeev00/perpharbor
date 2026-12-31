@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { OrderTicketPanel } from '../components/OrderTicketPanel';
 import { usePaperStore } from '../engine/paperStore';
@@ -45,6 +45,98 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
     const submitBtn = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
     expect(submitBtn.textContent).toContain('Waiting for Ask Quote');
+  });
+
+  it('keeps withdrawn ask unavailable even when older L2 book has ask 100, and mirrors for withdrawn bid (P1-05)', () => {
+    const withdrawnAskQuote = {
+      coin: 'BTC',
+      bestBid: 98,
+      bestBidSize: 5,
+      bestAsk: 0,
+      bestAskSize: 0,
+      midPrice: 98,
+      spread: 0,
+      spreadPct: 0,
+      timestamp: 2000,
+      receivedAt: Date.now(),
+      bidReceivedAt: Date.now(),
+      askReceivedAt: 0,
+    };
+    useMarketStore.setState({
+      feedMode: 'live',
+      effectiveFeed: 'live',
+      status: 'live',
+      activeCoin: 'BTC',
+      markets: {
+        BTC: {
+          coin: 'BTC',
+          markPrice: 99,
+          midPrice: 99,
+          lastPrice: 99,
+          bestBid: 98,
+          bestAsk: 0,
+          prevDayPrice: 99,
+          change24hPct: 0,
+          fundingRate: 0.00001,
+          openInterestUsd: 1_000_000,
+          volume24hUsd: 5_000_000,
+          maxLeverage: 40,
+          szDecimals: 5,
+          singleTierMaxNotionalUsd: 150_000_000,
+        },
+      },
+      // Older full L2 snapshot at t=1000 still has ask 100 & bid 99
+      orderBook: {
+        coin: 'BTC',
+        bids: [{ price: 99, size: 10, total: 10, orders: 2 }],
+        asks: [{ price: 100, size: 10, total: 10, orders: 2 }],
+        spread: 1,
+        spreadPct: 1,
+        midPrice: 99.5,
+        timestamp: 1000,
+      },
+      topQuote: withdrawnAskQuote,
+      quotesByCoin: { BTC: withdrawnAskQuote },
+    });
+
+    const { rerender } = render(<OrderTicketPanel />);
+
+    // Market Long MUST be disabled (ask withdrawn!) — never buys at older L2 ask 100
+    const buyBtn = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
+    expect(buyBtn.disabled).toBe(true);
+    expect(buyBtn.textContent).toContain('Waiting for Ask Quote');
+
+    // Market Short IS enabled against active bid 98
+    fireEvent.click(screen.getByTestId('side-short-btn'));
+    expect((screen.getByTestId('submit-order-btn') as HTMLButtonElement).disabled).toBe(false);
+
+    // Mirror: newer BBO withdraws bid (bestBid = 0, bestAsk = 101)
+    const withdrawnBidQuote = {
+      coin: 'BTC',
+      bestBid: 0,
+      bestBidSize: 0,
+      bestAsk: 101,
+      bestAskSize: 5,
+      midPrice: 101,
+      spread: 0,
+      spreadPct: 0,
+      timestamp: 3000,
+      receivedAt: Date.now(),
+      bidReceivedAt: 0,
+      askReceivedAt: Date.now(),
+    };
+    act(() => {
+      useMarketStore.setState({
+        topQuote: withdrawnBidQuote,
+        quotesByCoin: { BTC: withdrawnBidQuote },
+      });
+    });
+    rerender(<OrderTicketPanel />);
+
+    // Market Short MUST now be disabled (bid withdrawn!) — never sells at older L2 bid 99
+    const sellBtn = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
+    expect(sellBtn.disabled).toBe(true);
+    expect(sellBtn.textContent).toContain('Waiting for Bid Quote');
   });
 
   it('flattens a near-full low-cash long via 100% USD crossing sell limit without reversing (P2-05)', () => {

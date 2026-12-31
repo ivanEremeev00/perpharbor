@@ -13,7 +13,32 @@ import {
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from './brandStore';
 
-const MAX_CANDLE_BUFFER = 500;
+export const MAX_CANDLE_BUFFER = 500;
+/** Maximum age (ms) for an off-screen coin's cached executable quote before expiring (P1-08) */
+export const QUOTE_FRESHNESS_MS = 30_000;
+
+/**
+ * Prunes per-key WS candle source cache to the exact same bounded retention window
+ * as `candleBuffers` (never exceeding `maxEntries` records) (P2-07).
+ */
+export function pruneWsCandleCache(
+  records: Record<number, WsCandleRecord>,
+  maxEntries = MAX_CANDLE_BUFFER,
+  minTime?: number,
+): Record<number, WsCandleRecord> {
+  const keys = Object.keys(records)
+    .map(Number)
+    .filter((t) => Number.isFinite(t) && (minTime === undefined || t >= minTime))
+    .sort((a, b) => a - b);
+
+  const keptKeys = keys.length > maxEntries ? keys.slice(keys.length - maxEntries) : keys;
+  const pruned: Record<number, WsCandleRecord> = {};
+  for (const t of keptKeys) {
+    const rec = records[t];
+    if (rec) pruned[t] = rec;
+  }
+  return pruned;
+}
 
 function bufferKey(feed: FeedMode, coin: string, timeframe: Timeframe): string {
   return `${feed}:${coin}:${timeframe}`;
@@ -329,20 +354,27 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         });
 
         // Mark-driven liquidations and TP/SL evaluation across ALL held coins independent of active tab (P1-06)
-        // Strictly pass ONLY real observed executable quotes (0 when unobserved — NEVER substitute markPx!) (P1-08)
+        // Enforce per-coin, per-side quote freshness independently of active screen (P1-08):
+        // an off-screen coin with an expired quote (> QUOTE_FRESHNESS_MS) yields 0 so TP stays pending!
         const paper = usePaperStore.getState();
         const ledger = paper.accounts[feed];
         const builderFeeBps = useBrandStore.getState().builderFeeBps;
         const quotesMap = get().quotesByCoin;
-        const marketsNow = get().markets;
+        const nowMs = Date.now();
 
         for (const coin of Object.keys(ledger.positions)) {
           const markPx = marks[coin];
           if (markPx !== undefined && markPx > 0) {
             const observed = quotesMap[coin];
+            const bidTs = observed ? (observed.bidReceivedAt ?? observed.receivedAt ?? 0) : 0;
+            const askTs = observed ? (observed.askReceivedAt ?? observed.receivedAt ?? 0) : 0;
+            const isBidFresh =
+              Boolean(observed && observed.bestBid > 0 && bidTs > 0 && nowMs - bidTs <= QUOTE_FRESHNESS_MS);
+            const isAskFresh =
+              Boolean(observed && observed.bestAsk > 0 && askTs > 0 && nowMs - askTs <= QUOTE_FRESHNESS_MS);
             const quoteForCoin = {
-              bestBid: observed?.bestBid || marketsNow[coin]?.bestBid || 0,
-              bestAsk: observed?.bestAsk || marketsNow[coin]?.bestAsk || 0,
+              bestBid: isBidFresh ? observed!.bestBid : 0,
+              bestAsk: isAskFresh ? observed!.bestAsk : 0,
             };
             paper.processMarkTick(feed, coin, markPx, builderFeeBps, quoteForCoin);
           }
@@ -379,8 +411,25 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (quote.coin !== state.activeCoin && !hasPositionOrOrder) return;
 
         // Enforce monotonic exchange timestamp so stale L2 never overwrites newer BBO (P1-14)
+        const nowMs = Date.now();
+        const stampedQuote: TopQuote = {
+          ...quote,
+          receivedAt: quote.receivedAt ?? nowMs,
+          bidReceivedAt:
+            quote.bidReceivedAt !== undefined
+              ? quote.bidReceivedAt
+              : quote.bestBid > 0
+                ? (quote.receivedAt ?? nowMs)
+                : 0,
+          askReceivedAt:
+            quote.askReceivedAt !== undefined
+              ? quote.askReceivedAt
+              : quote.bestAsk > 0
+                ? (quote.receivedAt ?? nowMs)
+                : 0,
+        };
         const existingQuote = state.quotesByCoin[quote.coin];
-        const mergedQuote = mergeMonotonicTopQuote(existingQuote, quote);
+        const mergedQuote = mergeMonotonicTopQuote(existingQuote, stampedQuote);
         if (mergedQuote === existingQuote) return;
 
         set((s) => {
@@ -419,6 +468,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
             mergedQuote.bestAskSize,
             builderFeeBps,
             marketTierCap,
+            mergedQuote.timestamp,
           );
         }
       },
@@ -450,7 +500,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         });
       },
 
-      onCandlesSnapshot: (coin, timeframe, incoming) => {
+      onCandlesSnapshot: (coin, timeframe, incoming, fetchStartedAt) => {
         if (get().feedSession !== nextSession) return;
         const cur = get();
         // Strictly scope candles to active symbol & interval (P1-02, P1-04)
@@ -458,11 +508,14 @@ export const useMarketStore = create<MarketState>((set, get) => ({
 
         const key = bufferKey(cur.effectiveFeed, coin, timeframe);
         const wsRecords = cur.wsCandlesByKey[key] ?? {};
-        const reqStartedAt = cur.snapshotRequestedAtByKey[key] ?? 0;
-        // Merge fresh REST snapshot cleanly while preserving in-flight WS bars (P2-07)
-        const merged = mergeCandleSnapshotWithLive(incoming, wsRecords, reqStartedAt);
+        // Use per-fetch boundary (including reconnect backfill!) so fresh REST updates stale WS bars (P2-07)
+        const boundaryTs = fetchStartedAt ?? cur.snapshotRequestedAtByKey[key] ?? 0;
+        const merged = mergeCandleSnapshotWithLive(incoming, wsRecords, boundaryTs);
+        const minRetainedTime = merged[0]?.time;
+        const prunedWs = pruneWsCandleCache(wsRecords, MAX_CANDLE_BUFFER, minRetainedTime);
         set((s) => ({
           candleBuffers: { ...s.candleBuffers, [key]: merged },
+          wsCandlesByKey: { ...s.wsCandlesByKey, [key]: prunedWs },
           candles: merged,
           latestCandle: merged[merged.length - 1] ?? null,
           candleVersion: s.candleVersion + 1,
@@ -477,12 +530,15 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         const key = bufferKey(cur.effectiveFeed, coin, timeframe);
         const merged = upsertCandleBar(cur.candleBuffers[key] ?? cur.candles, candle);
         const prevWs = cur.wsCandlesByKey[key] ?? {};
+        const minRetainedTime = merged[0]?.time;
+        const nextWs = pruneWsCandleCache(
+          { ...prevWs, [candle.time]: { bar: candle, receivedAt: Date.now() } },
+          MAX_CANDLE_BUFFER,
+          minRetainedTime,
+        );
         set((s) => ({
           candleBuffers: { ...s.candleBuffers, [key]: merged },
-          wsCandlesByKey: {
-            ...s.wsCandlesByKey,
-            [key]: { ...prevWs, [candle.time]: { bar: candle, receivedAt: Date.now() } },
-          },
+          wsCandlesByKey: { ...s.wsCandlesByKey, [key]: nextWs },
           candles: merged,
           latestCandle: candle,
         }));

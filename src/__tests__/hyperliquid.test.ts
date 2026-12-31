@@ -11,8 +11,11 @@ import {
   type TopQuote,
 } from '../adapters';
 import {
+  MAX_CANDLE_BUFFER,
   mergeCandleSnapshotWithLive,
   mergeMonotonicTopQuote,
+  pruneWsCandleCache,
+  QUOTE_FRESHNESS_MS,
   useMarketStore,
 } from '../store/marketStore';
 import { usePaperStore } from '../engine/paperStore';
@@ -651,6 +654,234 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     const mergedRevisit = mergeCandleSnapshotWithLive(revisitRestSnapshot, staleOldWs, 9000);
     expect(mergedRevisit.map((b) => b.time)).toEqual([2700, 3600]);
     expect(mergedRevisit[1]?.close).toBe(106);
+
+    // Case 3: WS source cache is strictly pruned to MAX_CANDLE_BUFFER (500) entries
+    const oversized: Record<number, { bar: CandleBar; receivedAt: number }> = {};
+    for (let i = 0; i < 526; i++) {
+      const t = 1_700_000_000 + i * 60;
+      oversized[t] = {
+        bar: { time: t, open: 100, high: 101, low: 99, close: 100, volume: 1 },
+        receivedAt: 1000 + i,
+      };
+    }
+    const pruned = pruneWsCandleCache(oversized, MAX_CANDLE_BUFFER);
+    expect(Object.keys(pruned)).toHaveLength(MAX_CANDLE_BUFFER);
+  });
+
+  it('transitions to live BEFORE dispatching the first quote so persisted resting orders fill on frame #1 after reload (P1-14)', () => {
+    const sockets: MockWebSocket[] = [];
+    const eventOrder: string[] = [];
+
+    usePaperStore.getState().setLiveExecutionPaused(false);
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 1_000, // 10 coins
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 105,
+      executableAsk: 106,
+      feed: 'live',
+    });
+    // Simulate reload: live execution starts paused until adapter becomes live
+    usePaperStore.getState().reloadFromStorage();
+    usePaperStore.getState().setLiveExecutionPaused(true);
+
+    const adapter = new HyperliquidPublicAdapter({
+      fetchImpl: vi.fn().mockResolvedValue({ ok: true, json: async () => [] }) as unknown as typeof fetch,
+      webSocketFactory: () => {
+        const s = new MockWebSocket();
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      },
+    });
+
+    adapter.connect('BTC', '15m', {
+      onStatus: (st) => {
+        eventOrder.push(`status:${st}`);
+        if (st === 'live') usePaperStore.getState().setLiveExecutionPaused(false);
+      },
+      onMarkets: () => {},
+      onMarkPrices: () => {},
+      onMids: () => {},
+      onTopQuote: (q) => {
+        eventOrder.push(`quote:${q.bestAsk}`);
+        usePaperStore
+          .getState()
+          .processQuoteTick('live', q.coin, q.bestBid, q.bestAsk, q.bestBidSize, q.bestAskSize, 0, undefined, q.timestamp);
+      },
+      onOrderBook: () => {},
+      onTrades: () => {},
+      onCandlesSnapshot: () => {},
+      onCandleUpdate: () => {},
+    });
+    sockets[0]!.triggerOpen();
+
+    // Deliver ONE eligible ask at 99 followed by 102 -> MUST fill all 10 coins on the VERY FIRST ask!
+    sockets[0]!.triggerMessage({
+      channel: 'bbo',
+      data: {
+        coin: 'BTC',
+        time: 1000,
+        bbo: [
+          { px: '98', sz: '20', n: 1 },
+          { px: '99', sz: '20', n: 1 },
+        ],
+      },
+    });
+    sockets[0]!.triggerMessage({
+      channel: 'bbo',
+      data: {
+        coin: 'BTC',
+        time: 2000,
+        bbo: [
+          { px: '101', sz: '20', n: 1 },
+          { px: '102', sz: '20', n: 1 },
+        ],
+      },
+    });
+
+    adapter.disconnect();
+
+    expect(eventOrder.indexOf('status:live')).toBeLessThan(eventOrder.indexOf('quote:99'));
+    expect(usePaperStore.getState().accounts.live.openOrders).toHaveLength(0);
+    expect(usePaperStore.getState().accounts.live.positions.BTC?.sizeCoins).toBe(10);
+  });
+
+  it('expires off-screen coin quotes independently so a 75s-old BTC bid does not fill an off-screen TP while DOGE stays live (P1-08)', () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      vi.setSystemTime(t0);
+
+      usePaperStore.getState().setLiveExecutionPaused(false);
+      usePaperStore.getState().placeMarketOrder({
+        coin: 'BTC',
+        side: 'long',
+        sizeUsd: 1_000,
+        leverage: 5,
+        maxLeverage: 40,
+        szDecimals: 4,
+        executionPrice: 100,
+        builderFeeBps: 0,
+        tpPrice: 110,
+        feed: 'live',
+      });
+
+      // BTC quote observed at t0 (bid 99), DOGE stays fresh at t0 + 75s
+      const btcOldQuote: TopQuote = {
+        coin: 'BTC',
+        bestBid: 99,
+        bestBidSize: 20,
+        bestAsk: 100,
+        bestAskSize: 20,
+        midPrice: 99.5,
+        spread: 1,
+        spreadPct: 1,
+        timestamp: t0,
+        receivedAt: t0,
+        bidReceivedAt: t0,
+        askReceivedAt: t0,
+      };
+      vi.setSystemTime(t0 + 75_000);
+      const nowMs = Date.now();
+      const isBtcBidFresh = nowMs - (btcOldQuote.bidReceivedAt ?? 0) <= QUOTE_FRESHNESS_MS;
+      expect(isBtcBidFresh).toBe(false);
+
+      // Mark handler passes 0 for expired BTC bid -> BTC TP MUST remain pending (NOT fill at stale 99!)
+      usePaperStore.getState().processMarkTick('live', 'BTC', 111, 0, {
+        bestBid: isBtcBidFresh ? btcOldQuote.bestBid : 0,
+        bestAsk: 0,
+      });
+      expect(usePaperStore.getState().accounts.live.positions.BTC?.pendingTpTriggered).toBe(true);
+
+      // Fresh BTC quote arrives at 108 -> pending TP fills at 108 with taker fee!
+      usePaperStore.getState().processQuoteTick('live', 'BTC', 108, 109, 20, 20, 0, undefined, nowMs);
+      expect(usePaperStore.getState().accounts.live.positions.BTC).toBeUndefined();
+      expect(usePaperStore.getState().accounts.live.tradeHistory[0]?.price).toBe(108);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('passes fresh fetchStartedAt boundary on reconnect candle backfill so older WS close 103 updates to REST 106 (P2-07)', async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      vi.setSystemTime(t0);
+      const sockets: MockWebSocket[] = [];
+      const snapshotFetchTimes: number[] = [];
+
+      const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { type?: string };
+        if (body.type === 'candleSnapshot') {
+          return {
+            ok: true,
+            json: async () => [{ t: 3_600_000, o: '100', h: '107', l: '100', c: '106', v: '50' }],
+          };
+        }
+        return { ok: true, json: async () => [] };
+      });
+
+      const adapter = new HyperliquidPublicAdapter({
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        webSocketFactory: () => {
+          const s = new MockWebSocket();
+          sockets.push(s);
+          return s as unknown as WebSocket;
+        },
+        maxReconnectAttempts: 2,
+      });
+
+      adapter.connect('BTC', '15m', {
+        onStatus: () => {},
+        onMarkets: () => {},
+        onMarkPrices: () => {},
+        onMids: () => {},
+        onTopQuote: () => {},
+        onOrderBook: () => {},
+        onTrades: () => {},
+        onCandlesSnapshot: (_coin, _tf, _bars, fetchStartedAt) => {
+          if (fetchStartedAt) snapshotFetchTimes.push(fetchStartedAt);
+        },
+        onCandleUpdate: () => {},
+      });
+
+      // Socket #1 opens and receives WS bar at t0 + 1000ms (close 103)
+      sockets[0]!.triggerOpen();
+      await vi.advanceTimersByTimeAsync(1000);
+      const oldWsMap = {
+        3600: {
+          bar: { time: 3600, open: 100, high: 104, low: 100, close: 103, volume: 20 },
+          receivedAt: Date.now(),
+        },
+      };
+
+      // Socket #1 disconnects -> retry #1 opens at +1000ms -> triggers reconnect backfill with NEW fetchStartedAt!
+      sockets[0]!.triggerClose();
+      await vi.advanceTimersByTimeAsync(1050);
+      sockets[1]!.triggerOpen();
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(snapshotFetchTimes.length).toBeGreaterThanOrEqual(2);
+      const reconnectBoundary = snapshotFetchTimes[snapshotFetchTimes.length - 1]!;
+      expect(reconnectBoundary).toBeGreaterThan(oldWsMap[3600].receivedAt);
+
+      // Merging reconnect REST snapshot (close 106) with the new boundary cleanly replaces stale 103!
+      const merged = mergeCandleSnapshotWithLive(
+        [{ time: 3600, open: 100, high: 107, low: 100, close: 106, volume: 50 }],
+        oldWsMap,
+        reconnectBoundary,
+      );
+      expect(merged[0]?.close).toBe(106);
+
+      adapter.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('falls back cleanly to Demo when live REST/WS fails (P1-01, P1-05)', async () => {

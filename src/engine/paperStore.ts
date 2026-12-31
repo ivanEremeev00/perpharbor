@@ -32,6 +32,8 @@ export interface PaperPosition {
   leverage: number;
   maxLeverage: number;
   szDecimals: number;
+  /** Instrument single-tier notional cap persisted with the position for Reverse/add (null = uncapped) (P1-07/P2) */
+  singleTierMaxNotionalUsd: number | null;
   margin: number;
   liqPrice: number;
   tpPrice: number | null;
@@ -216,6 +218,12 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
 
   const maxLeverage = isFinitePositive(r.maxLeverage) ? Math.min(r.maxLeverage, 50) : 40;
   const szDecimals = isFiniteNonNegative(r.szDecimals) ? Math.min(Math.floor(r.szDecimals), 8) : 4;
+  const singleTierMaxNotionalUsd =
+    r.singleTierMaxNotionalUsd === null
+      ? null
+      : isFinitePositive(r.singleTierMaxNotionalUsd)
+        ? r.singleTierMaxNotionalUsd
+        : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
   const side = r.side as Side;
   const liqPrice = calcIsolatedLiquidationPrice({
     side,
@@ -238,6 +246,7 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
     leverage: r.leverage,
     maxLeverage,
     szDecimals,
+    singleTierMaxNotionalUsd,
     margin: r.margin,
     liqPrice,
     tpPrice: tpValid ? rawTp : null,
@@ -516,12 +525,14 @@ function executeFillOnLedger(
   let nextCash = cashPool;
   const fills: PaperFill[] = [];
 
-  const tierCap =
+  const storedTierCap: number | null =
     params.singleTierMaxNotionalUsd === null
-      ? Infinity
+      ? null
       : isFinitePositive(params.singleTierMaxNotionalUsd)
         ? params.singleTierMaxNotionalUsd
         : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
+
+  const tierCap = storedTierCap === null ? Infinity : storedTierCap;
 
   if (!existing) {
     if (sizeUsd > tierCap + 1e-6) {
@@ -554,6 +565,7 @@ function executeFillOnLedger(
       leverage,
       maxLeverage,
       szDecimals,
+      singleTierMaxNotionalUsd: storedTierCap,
       margin,
       liqPrice: calcIsolatedLiquidationPrice({
         side,
@@ -627,6 +639,10 @@ function executeFillOnLedger(
       margin: totalMargin,
       leverage: Math.round(effectiveLeverage * 10) / 10,
       maxLeverage: effectiveMaxLev,
+      singleTierMaxNotionalUsd:
+        params.singleTierMaxNotionalUsd !== undefined
+          ? storedTierCap
+          : existing.singleTierMaxNotionalUsd,
       liqPrice: calcIsolatedLiquidationPrice({
         side,
         entryPrice: weightedEntry,
@@ -734,6 +750,7 @@ function executeFillOnLedger(
         leverage,
         maxLeverage,
         szDecimals,
+        singleTierMaxNotionalUsd: storedTierCap,
         margin: flipMargin,
         liqPrice: calcIsolatedLiquidationPrice({
           side,
@@ -885,6 +902,7 @@ export interface PaperState {
     openPrice: number,
     builderFeeBps: number,
     feed?: FeedMode,
+    marketSingleTierCap?: number | null,
   ) => ActionResult;
   /** Strictly mark-driven liquidation & TP/SL evaluation (P1-06, P1-08) */
   processMarkTick: (
@@ -904,6 +922,7 @@ export interface PaperState {
     askSize?: number,
     builderFeeBps?: number,
     marketSingleTierCap?: number | null,
+    quoteTimestamp?: number,
   ) => void;
   resetAccount: (feed?: FeedMode) => void;
   reloadFromStorage: () => void;
@@ -918,6 +937,89 @@ function projectActive(activeFeed: FeedMode, accounts: Record<FeedMode, PaperAcc
     openOrders: active.openOrders,
     tradeHistory: active.tradeHistory,
   };
+}
+
+interface ConsumedQuoteEntry {
+  exchangeTs: number;
+  price: number;
+  consumedCoins: number;
+}
+
+// Tracks liquidity already consumed from an observed quote at `(feed, coin, side, exchangeTs, price)`
+// so equivalent L2 & BBO frames at the same exchange timestamp never double-fill (P1-14 Fix B).
+const consumedQuoteLiquidity = new Map<string, ConsumedQuoteEntry>();
+
+function consumedKey(feed: FeedMode, coin: string, quoteSide: 'bid' | 'ask'): string {
+  return `${feed}:${coin}:${quoteSide}`;
+}
+
+function getRemainingObservedLiquidity(
+  feed: FeedMode,
+  coin: string,
+  quoteSide: 'bid' | 'ask',
+  exchangeTs: number | undefined,
+  price: number,
+  reportedSize: number,
+  szDecimals: number,
+): number {
+  if (!Number.isFinite(reportedSize) || reportedSize <= 0) return 0;
+  if (typeof exchangeTs !== 'number' || !Number.isFinite(exchangeTs) || exchangeTs <= 0) {
+    return reportedSize;
+  }
+  const key = consumedKey(feed, coin, quoteSide);
+  const prior = consumedQuoteLiquidity.get(key);
+  if (!prior) return reportedSize;
+  if (exchangeTs > prior.exchangeTs || prior.price !== price) {
+    consumedQuoteLiquidity.delete(key);
+    return reportedSize;
+  }
+  if (exchangeTs === prior.exchangeTs && prior.price === price) {
+    return subtractSizeCoins(reportedSize, prior.consumedCoins, szDecimals);
+  }
+  // Older exchangeTs than already consumed -> 0 remaining
+  return 0;
+}
+
+function recordConsumedLiquidity(
+  feed: FeedMode,
+  coin: string,
+  quoteSide: 'bid' | 'ask',
+  exchangeTs: number | undefined,
+  price: number,
+  filledCoins: number,
+  szDecimals: number,
+): void {
+  if (
+    typeof exchangeTs !== 'number' ||
+    !Number.isFinite(exchangeTs) ||
+    exchangeTs <= 0 ||
+    !Number.isFinite(filledCoins) ||
+    filledCoins <= 0
+  ) {
+    return;
+  }
+  const key = consumedKey(feed, coin, quoteSide);
+  const prior = consumedQuoteLiquidity.get(key);
+  if (prior && prior.exchangeTs === exchangeTs && prior.price === price) {
+    consumedQuoteLiquidity.set(key, {
+      exchangeTs,
+      price,
+      consumedCoins: addSizeCoins(prior.consumedCoins, filledCoins, szDecimals),
+    });
+  } else if (!prior || exchangeTs >= prior.exchangeTs) {
+    consumedQuoteLiquidity.set(key, {
+      exchangeTs,
+      price,
+      consumedCoins: filledCoins,
+    });
+  }
+}
+
+function clearConsumedLiquidityForFeed(feed: FeedMode): void {
+  const prefix = `${feed}:`;
+  for (const k of Array.from(consumedQuoteLiquidity.keys())) {
+    if (k.startsWith(prefix)) consumedQuoteLiquidity.delete(k);
+  }
 }
 
 const bootData = loadPaperAccountsFromStorage();
@@ -1065,15 +1167,47 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         input.side === 'long' ? input.executableAskSize : input.executableBidSize;
 
       let eligibleLevels: BookLiquidityLevel[];
+      const effectiveQuoteTs = bboIsNewerThanBook
+        ? input.quoteTimestamp
+        : (input.bookTimestamp ?? input.quoteTimestamp);
+      const quoteSide: 'bid' | 'ask' = input.side === 'long' ? 'ask' : 'bid';
+
       if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
-        eligibleLevels = input.oppositeBookLevels.filter(
-          (lvl) =>
-            lvl.size > 0 &&
-            (input.side === 'long' ? lvl.price <= limitPrice : lvl.price >= limitPrice),
-        );
+        eligibleLevels = input.oppositeBookLevels
+          .filter(
+            (lvl) =>
+              lvl.size > 0 &&
+              (input.side === 'long' ? lvl.price <= limitPrice : lvl.price >= limitPrice),
+          )
+          .map((lvl, idx) =>
+            idx === 0
+              ? {
+                  ...lvl,
+                  size: getRemainingObservedLiquidity(
+                    feed,
+                    input.coin,
+                    quoteSide,
+                    effectiveQuoteTs,
+                    lvl.price,
+                    lvl.size,
+                    szDecimals,
+                  ),
+                }
+              : lvl,
+          )
+          .filter((lvl) => lvl.size > 0);
       } else if (typeof explicitTopSize === 'number') {
         // Explicit 0 size fills 0 coins (never falls back to unlimited!) (P1-14)
-        eligibleLevels = explicitTopSize > 0 ? [{ price: execPrice, size: explicitTopSize }] : [];
+        const avail = getRemainingObservedLiquidity(
+          feed,
+          input.coin,
+          quoteSide,
+          effectiveQuoteTs,
+          execPrice,
+          explicitTopSize,
+          szDecimals,
+        );
+        eligibleLevels = avail > 0 ? [{ price: execPrice, size: avail }] : [];
       } else {
         eligibleLevels = [{ price: execPrice, size: requestedCoins }];
       }
@@ -1113,6 +1247,18 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           break;
         }
         working = next;
+        // Record consumed top-level liquidity at this exchange timestamp so L2/BBO never double-fill (P1-14 Fix B)
+        if (level.price === execPrice) {
+          recordConsumedLiquidity(
+            feed,
+            input.coin,
+            quoteSide,
+            effectiveQuoteTs,
+            level.price,
+            fillCoins,
+            szDecimals,
+          );
+        }
         // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333) (P2-02)
         remainingCoins = subtractSizeCoins(remainingCoins, fillCoins, szDecimals);
         filledCoinsTotal = addSizeCoins(filledCoinsTotal, fillCoins, szDecimals);
@@ -1278,7 +1424,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     return result;
   },
 
-  reversePosition: (coin, closePrice, openPrice, builderFeeBps, feedArg) => {
+  reversePosition: (coin, closePrice, openPrice, builderFeeBps, feedArg, marketSingleTierCap) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
     if (feed === 'live' && s.liveExecutionPaused) {
@@ -1294,9 +1440,11 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     const safeBuilderBps = clampBuilderFeeBps(builderFeeBps);
     const oppositeSide: Side = pos.side === 'long' ? 'short' : 'long';
+    const effectiveTierCap =
+      marketSingleTierCap !== undefined ? marketSingleTierCap : pos.singleTierMaxNotionalUsd;
 
-    // Atomic two-leg preflight on an isolated candidate ledger (P1-09):
-    // If leg 2 fails affordability, ZERO state is committed and original position remains intact!
+    // Atomic two-leg preflight on an isolated candidate ledger (P1-09, P1-07/P2):
+    // Carries instrument's single-tier cap into leg 2; commits ZERO state on rejection!
     const leg1 = closePositionOnLedger(ledger, {
       coin,
       exitPrice: closePrice,
@@ -1313,6 +1461,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       leverage: pos.leverage,
       maxLeverage: pos.maxLeverage,
       szDecimals: pos.szDecimals,
+      singleTierMaxNotionalUsd: effectiveTierCap,
       executionPrice: openPrice,
       orderType: 'market',
       exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
@@ -1325,7 +1474,10 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     if (!leg2.result.ok) {
       return {
         ok: false,
-        error: 'Cannot reverse: insufficient post-close equity for opposite leg (position kept unchanged)',
+        error:
+          leg2.result.error && leg2.result.error.includes('single-tier')
+            ? `${leg2.result.error} (position kept unchanged)`
+            : 'Cannot reverse: insufficient post-close equity for opposite leg (position kept unchanged)',
       };
     }
 
@@ -1453,6 +1605,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     askSize,
     builderFeeBps = 0,
     marketSingleTierCap,
+    quoteTimestamp,
   ) => {
     const s = get();
     if (feed === 'live' && s.liveExecutionPaused) return;
@@ -1501,11 +1654,18 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return;
     }
 
-    // Explicit numeric 0 size means ZERO liquidity (never fall back to Infinity!) (P1-14)
+    // Explicit numeric 0 size means ZERO liquidity (never fall back to Infinity!) AND
+    // deduplicate consumed liquidity across equivalent L2/BBO timestamps (P1-14 Fix B)
+    const askDec = matchingLongs[0]?.szDecimals ?? 4;
+    const bidDec = matchingShorts[0]?.szDecimals ?? 4;
     let remainingAskLiquidity =
-      typeof askSize === 'number' ? (Number.isFinite(askSize) && askSize > 0 ? askSize : 0) : Infinity;
+      typeof askSize === 'number'
+        ? getRemainingObservedLiquidity(feed, coin, 'ask', quoteTimestamp, bestAsk, askSize, askDec)
+        : Infinity;
     let remainingBidLiquidity =
-      typeof bidSize === 'number' ? (Number.isFinite(bidSize) && bidSize > 0 ? bidSize : 0) : Infinity;
+      typeof bidSize === 'number'
+        ? getRemainingObservedLiquidity(feed, coin, 'bid', quoteTimestamp, bestBid, bidSize, bidDec)
+        : Infinity;
 
     const updatedOrdersById = new Map<string, PaperLimitOrder | null>();
 
@@ -1556,8 +1716,10 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           mutated = true;
           if (isLongSide && remainingAskLiquidity !== Infinity) {
             remainingAskLiquidity = subtractSizeCoins(remainingAskLiquidity, fillCoins, order.szDecimals);
+            recordConsumedLiquidity(feed, coin, 'ask', quoteTimestamp, bestAsk, fillCoins, order.szDecimals);
           } else if (!isLongSide && remainingBidLiquidity !== Infinity) {
             remainingBidLiquidity = subtractSizeCoins(remainingBidLiquidity, fillCoins, order.szDecimals);
+            recordConsumedLiquidity(feed, coin, 'bid', quoteTimestamp, bestBid, fillCoins, order.szDecimals);
           }
 
           if (isExactFullFill) {
@@ -1615,6 +1777,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
   resetAccount: (feedArg) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
+    clearConsumedLiquidityForFeed(feed);
     const nextAccounts = { ...s.accounts, [feed]: makeEmptyLedger() };
     set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts);

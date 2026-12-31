@@ -589,5 +589,44 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     usePaperStore.getState().processQuoteTick('live', 'BTC', 99.5, 100, 50_000, 50_000);
     expect(usePaperStore.getState().openOrders).toHaveLength(0);
     expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(40_000);
+    expect(usePaperStore.getState().positions.BTC?.singleTierMaxNotionalUsd).toBe(150_000_000);
+
+    // Reverse that same funded $4M BTC position after reload -> MUST carry BTC's $150M cap into leg 2!
+    usePaperStore.getState().reloadFromStorage();
+    const rev = usePaperStore.getState().reversePosition('BTC', 100, 100, 0);
+    expect(rev.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC?.side).toBe('short');
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(40_000);
+  });
+
+  it('deduplicates consumed liquidity across equivalent L2 and BBO frames at the same exchange timestamp (P1-14)', () => {
+    // 10-coin resting buy @ 100
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'SOL',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 1_000,
+      leverage: 10,
+      maxLeverage: 20,
+      szDecimals: 2,
+      builderFeeBps: 0,
+      executableBid: 104,
+      executableAsk: 105,
+    });
+
+    // BBO at t=1000 shows 4 coins @ ask 100 -> fills 4 coins (6 remaining)
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1000);
+    expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Equivalent L2 frame at the EXACT SAME t=1000 showing the same 4 coins @ 100 -> MUST fill 0 additional coins!
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1000);
+    expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Newer quote at t=1500 showing fresh 4 coins @ 100 -> fills 4 more (total 8)
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1500);
+    expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(8);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(2);
   });
 });

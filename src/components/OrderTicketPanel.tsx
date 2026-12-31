@@ -60,23 +60,31 @@ export function OrderTicketPanel() {
   const activeTopQuote = topQuote && topQuote.coin === activeCoin ? topQuote : null;
   const activeBook = orderBook && orderBook.coin === activeCoin ? orderBook : null;
 
-  // Strictly observed executable quotes — NEVER fall back to markPrice (P1-05)
-  const bestAsk =
-    (activeTopQuote && activeTopQuote.bestAsk > 0 ? activeTopQuote.bestAsk : 0) ||
-    (activeBook ? (activeBook.asks[0]?.price ?? 0) : 0) ||
-    (market && market.bestAsk > 0 ? market.bestAsk : 0);
-  const bestBid =
-    (activeTopQuote && activeTopQuote.bestBid > 0 ? activeTopQuote.bestBid : 0) ||
-    (activeBook ? (activeBook.bids[0]?.price ?? 0) : 0) ||
-    (market && market.bestBid > 0 ? market.bestBid : 0);
-  const bestAskSize =
-    activeTopQuote && activeTopQuote.bestAsk > 0
-      ? activeTopQuote.bestAskSize
-      : activeBook?.asks[0]?.size;
-  const bestBidSize =
-    activeTopQuote && activeTopQuote.bestBid > 0
-      ? activeTopQuote.bestBidSize
-      : activeBook?.bids[0]?.size;
+  // Strictly observed executable quotes — NEVER fall back to markPrice AND NEVER fall back to an
+  // older L2 book when a newer BBO explicitly withdrew a side (bestAsk === 0 or bestBid === 0) (P1-05)
+  const useTopQuote =
+    activeTopQuote !== null && (!activeBook || activeTopQuote.timestamp >= activeBook.timestamp);
+
+  const bestAsk = useTopQuote
+    ? activeTopQuote.bestAsk
+    : activeBook
+      ? (activeBook.asks[0]?.price ?? 0)
+      : market && market.bestAsk > 0
+        ? market.bestAsk
+        : 0;
+  const bestBid = useTopQuote
+    ? activeTopQuote.bestBid
+    : activeBook
+      ? (activeBook.bids[0]?.price ?? 0)
+      : market && market.bestBid > 0
+        ? market.bestBid
+        : 0;
+  const bestAskSize = useTopQuote
+    ? activeTopQuote.bestAskSize
+    : activeBook?.asks[0]?.size;
+  const bestBidSize = useTopQuote
+    ? activeTopQuote.bestBidSize
+    : activeBook?.bids[0]?.size;
 
   const marketExecPrice = side === 'long' ? bestAsk : bestBid;
   const missingExecutableSide = orderType === 'market' && marketExecPrice <= 0;

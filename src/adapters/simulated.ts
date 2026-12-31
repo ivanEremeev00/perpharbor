@@ -173,6 +173,7 @@ function bookToTopQuote(book: OrderBookSnapshot): TopQuote {
   const bestBidSize = book.bids[0]?.size ?? 0;
   const bestAsk = book.asks[0]?.price ?? book.midPrice;
   const bestAskSize = book.asks[0]?.size ?? 0;
+  const nowMs = Date.now();
   return {
     coin: book.coin,
     bestBid,
@@ -183,6 +184,9 @@ function bookToTopQuote(book: OrderBookSnapshot): TopQuote {
     spread: book.spread,
     spreadPct: book.spreadPct,
     timestamp: book.timestamp,
+    receivedAt: nowMs,
+    bidReceivedAt: bestBid > 0 ? nowMs : 0,
+    askReceivedAt: bestAsk > 0 ? nowMs : 0,
   };
 }
 

@@ -65,6 +65,9 @@ export interface TopQuote {
   timestamp: number;
   /** Local receipt timestamp in ms (used for executable quote freshness checks) */
   receivedAt?: number;
+  /** Per-side local receipt timestamps in ms (0 when side was withdrawn/absent) (P1-05, P1-08) */
+  bidReceivedAt?: number;
+  askReceivedAt?: number;
 }
 
 export interface TradeTick {
@@ -109,7 +112,12 @@ export interface FeedCallbacks {
   /** Authoritative full L2 ladder snapshot */
   onOrderBook: (book: OrderBookSnapshot) => void;
   onTrades: (coin: string, trades: TradeTick[], replace?: boolean) => void;
-  onCandlesSnapshot: (coin: string, timeframe: Timeframe, candles: CandleBar[]) => void;
+  onCandlesSnapshot: (
+    coin: string,
+    timeframe: Timeframe,
+    candles: CandleBar[],
+    fetchStartedAt?: number,
+  ) => void;
   onCandleUpdate: (coin: string, timeframe: Timeframe, candle: CandleBar) => void;
 }
 
