@@ -303,4 +303,189 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
     // Position MUST flatten cleanly to undefined — NEVER reverse into Long!
     expect(usePaperStore.getState().positions.BTC).toBeUndefined();
   });
+
+  it('rejects 74s-old DOGE exchange timestamp on both Market and crossing Limit, then executes on fresh quote (P1-08)', () => {
+    const now = Date.now();
+    const staleQuote = {
+      coin: 'DOGE',
+      bestBid: 0.14,
+      bestBidSize: 100_000,
+      bestAsk: 0.15,
+      bestAskSize: 100_000,
+      midPrice: 0.145,
+      spread: 0.01,
+      spreadPct: 6.89,
+      timestamp: now - 74_000, // 74s old genuine ms epoch timestamp
+      receivedAt: now,
+      bidReceivedAt: now,
+      askReceivedAt: now,
+    };
+
+    useMarketStore.setState({
+      feedMode: 'live',
+      effectiveFeed: 'live',
+      status: 'live',
+      activeCoin: 'DOGE',
+      markets: {
+        DOGE: {
+          coin: 'DOGE',
+          markPrice: 0.145,
+          midPrice: 0.145,
+          lastPrice: 0.145,
+          bestBid: 0,
+          bestAsk: 0,
+          prevDayPrice: 0.14,
+          change24hPct: 3.57,
+          fundingRate: 0.00001,
+          openInterestUsd: 100_000_000,
+          volume24hUsd: 200_000_000,
+          maxLeverage: 10,
+          szDecimals: 0,
+          singleTierMaxNotionalUsd: 3_000_000,
+        },
+      },
+      orderBook: null,
+      topQuote: staleQuote,
+      quotesByCoin: { DOGE: staleQuote },
+    });
+
+    const { rerender } = render(<OrderTicketPanel />);
+
+    // 1. Market buy MUST be disabled against 74s-old ask
+    const submitBtn = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.textContent).toContain('Waiting for Ask Quote');
+
+    // Direct store-level Market submission with 74s-old timestamp MUST also fail with 0 fills
+    const directMarket = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'long',
+      sizeUsd: 10,
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.15,
+      builderFeeBps: 0,
+      quoteTimestamp: now - 74_000,
+      quoteReceivedAt: now,
+    });
+    expect(directMarket.ok).toBe(false);
+    expect(usePaperStore.getState().positions.DOGE).toBeUndefined();
+
+    // 2. Crossing $10 Limit buy @ 0.15 on 74s-old quote MUST produce zero immediate fills
+    fireEvent.click(screen.getByTestId('ordertype-limit-btn'));
+    fireEvent.change(screen.getByTestId('limit-price-input'), { target: { value: '0.15' } });
+    fireEvent.change(screen.getByTestId('order-size-input'), { target: { value: '10' } });
+    fireEvent.click(screen.getByTestId('submit-order-btn'));
+    expect(usePaperStore.getState().positions.DOGE).toBeUndefined();
+    expect(usePaperStore.getState().tradeHistory).toHaveLength(0);
+
+    // 3. Deliver genuinely fresh DOGE quote -> Market buy enables and fills 66 DOGE @ 0.15
+    const freshQuote = {
+      ...staleQuote,
+      timestamp: Date.now(),
+      receivedAt: Date.now(),
+      bidReceivedAt: Date.now(),
+      askReceivedAt: Date.now(),
+    };
+    act(() => {
+      useMarketStore.setState({
+        topQuote: freshQuote,
+        quotesByCoin: { DOGE: freshQuote },
+      });
+    });
+    rerender(<OrderTicketPanel />);
+
+    fireEvent.click(screen.getByTestId('ordertype-market-btn'));
+    fireEvent.change(screen.getByTestId('order-size-input'), { target: { value: '10' } });
+
+    // Derived Quantity field MUST use executable floored lot count: 66 (never 67) (v0.2 UI P2-2)
+    expect((screen.getByTestId('order-qty-input') as HTMLInputElement).value).toBe('66');
+
+    fireEvent.click(screen.getByTestId('submit-order-btn'));
+    expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(66);
+    expect(usePaperStore.getState().positions.DOGE?.entryPrice).toBe(0.15);
+  });
+
+  it('snaps percentage slider to 5 labeled stops (step 25) and clears stale selection on edit or $ chip (v0.2 UI P2-3)', () => {
+    const now = Date.now();
+    const quote = {
+      coin: 'BTC',
+      bestBid: 100,
+      bestBidSize: 1000,
+      bestAsk: 100,
+      bestAskSize: 1000,
+      midPrice: 100,
+      spread: 0,
+      spreadPct: 0,
+      timestamp: now,
+      receivedAt: now,
+      bidReceivedAt: now,
+      askReceivedAt: now,
+    };
+    useMarketStore.setState({
+      feedMode: 'live',
+      effectiveFeed: 'live',
+      status: 'live',
+      activeCoin: 'BTC',
+      markets: {
+        BTC: {
+          coin: 'BTC',
+          markPrice: 100,
+          midPrice: 100,
+          lastPrice: 100,
+          bestBid: 100,
+          bestAsk: 100,
+          prevDayPrice: 100,
+          change24hPct: 0,
+          fundingRate: 0,
+          openInterestUsd: 1_000_000,
+          volume24hUsd: 5_000_000,
+          maxLeverage: 40,
+          szDecimals: 4,
+          singleTierMaxNotionalUsd: 150_000_000,
+        },
+      },
+      orderBook: null,
+      topQuote: quote,
+      quotesByCoin: { BTC: quote },
+    });
+
+    render(<OrderTicketPanel />);
+
+    const slider = screen.getByTestId('size-pct-slider') as HTMLInputElement;
+    expect(slider.min).toBe('0');
+    expect(slider.max).toBe('100');
+    expect(slider.step).toBe('25');
+
+    // Select 100% -> slider is 100 and 100% button is pressed
+    const pct100Btn = screen.getByTestId('size-pct-100');
+    fireEvent.click(pct100Btn);
+    expect(slider.value).toBe('100');
+    expect(pct100Btn.getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking $100 chip MUST clear stale 100% selection & slider
+    fireEvent.click(screen.getByText('$100'));
+    expect(slider.value).toBe('0');
+    expect(pct100Btn.getAttribute('aria-pressed')).toBe('false');
+
+    // Re-select 100%, then manually enter $37 -> MUST clear stale 100% selection & slider
+    fireEvent.click(pct100Btn);
+    expect(slider.value).toBe('100');
+    fireEvent.change(screen.getByTestId('order-size-input'), { target: { value: '37' } });
+    expect(slider.value).toBe('0');
+    expect(pct100Btn.getAttribute('aria-pressed')).toBe('false');
+
+    // Re-select 100%, then manually edit Quantity -> MUST clear stale 100% selection & slider
+    fireEvent.click(pct100Btn);
+    expect(slider.value).toBe('100');
+    fireEvent.change(screen.getByTestId('order-qty-input'), { target: { value: '2' } });
+    expect(slider.value).toBe('0');
+    expect(pct100Btn.getAttribute('aria-pressed')).toBe('false');
+
+    // 10% shortcut button remains functional
+    const pct10Btn = screen.getByTestId('size-pct-10');
+    fireEvent.click(pct10Btn);
+    expect(pct10Btn.getAttribute('aria-pressed')).toBe('true');
+  });
 });

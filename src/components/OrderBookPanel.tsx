@@ -29,17 +29,22 @@ function formatCompactNumber(val: number, maxDecimals = 2): string {
   return val.toFixed(maxDecimals);
 }
 
+function formatUsdBookValue(usd: number, compact: boolean): string {
+  if (compact) return `$${formatCompactNumber(usd, usd >= 1000 ? 2 : 0)}`;
+  return `$${usd.toLocaleString('en-US', { maximumFractionDigits: usd >= 100 ? 0 : 2 })}`;
+}
+
 function formatBookQty(
   sizeCoins: number,
   price: number,
   szDecimals: number | undefined,
   compact: boolean,
   quoteUsd: boolean,
+  explicitUsd?: number,
 ): string {
   if (quoteUsd) {
-    const usd = sizeCoins * price;
-    if (compact) return `$${formatCompactNumber(usd, 0)}`;
-    return `$${usd.toLocaleString('en-US', { maximumFractionDigits: usd >= 100 ? 0 : 2 })}`;
+    const usd = explicitUsd !== undefined ? explicitUsd : sizeCoins * price;
+    return formatUsdBookValue(usd, compact);
   }
   if (compact && sizeCoins >= 1000) {
     return formatCompactNumber(sizeCoins, 2);
@@ -131,16 +136,26 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
   }, [ladderHeight, alignment]);
 
   // Authoritative full L2 ladder (never pruned by BBO updates) (P1-03)
+  // Accumulate true per-level USD notional from spread outward so Total matches sweep tooltip (v0.2 UI P2-1)
   const visibleAsks = useMemo(() => {
     if (alignment === 'bids') return [];
     if (!orderBook || orderBook.coin !== activeCoin) return [];
-    return orderBook.asks.slice(0, perSideCount).reverse();
+    let cumUsd = 0;
+    const withCum = orderBook.asks.slice(0, perSideCount).map((level) => {
+      cumUsd += level.price * level.size;
+      return { ...level, cumUsd };
+    });
+    return withCum.reverse();
   }, [orderBook, activeCoin, perSideCount, alignment]);
 
   const visibleBids = useMemo(() => {
     if (alignment === 'asks') return [];
     if (!orderBook || orderBook.coin !== activeCoin) return [];
-    return orderBook.bids.slice(0, perSideCount);
+    let cumUsd = 0;
+    return orderBook.bids.slice(0, perSideCount).map((level) => {
+      cumUsd += level.price * level.size;
+      return { ...level, cumUsd };
+    });
   }, [orderBook, activeCoin, perSideCount, alignment]);
 
   const maxAskTotal = useMemo(
@@ -369,7 +384,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
                           {formatBookQty(level.size, level.price, szDecimals, compactQty, quoteUsd)}
                         </span>
                         <span className="relative text-right" style={{ color: 'var(--text-secondary)' }}>
-                          {formatBookQty(level.total, level.price, szDecimals, compactQty, quoteUsd)}
+                          {formatBookQty(level.total, level.price, szDecimals, compactQty, quoteUsd, level.cumUsd)}
                         </span>
                       </button>
                     );
@@ -446,7 +461,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
                           {formatBookQty(level.size, level.price, szDecimals, compactQty, quoteUsd)}
                         </span>
                         <span className="relative text-right" style={{ color: 'var(--text-secondary)' }}>
-                          {formatBookQty(level.total, level.price, szDecimals, compactQty, quoteUsd)}
+                          {formatBookQty(level.total, level.price, szDecimals, compactQty, quoteUsd, level.cumUsd)}
                         </span>
                       </button>
                     );

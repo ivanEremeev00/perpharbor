@@ -435,21 +435,33 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (quote.coin !== state.activeCoin && !hasPositionOrOrder) return;
 
         // Enforce monotonic exchange timestamp so stale L2 never overwrites newer BBO (P1-14)
-        // AND check exchange observation timestamp freshness so delayed frames never fill pending TPs (P1-08)
+        // AND check exchange observation timestamp freshness so delayed frames NEVER publish
+        // stale executable bid/ask prices to the active ticket or pending TPs (P1-08)
         const nowMs = Date.now();
         const obsFresh = isExchangeTimestampFresh(quote.timestamp, nowMs, QUOTE_FRESHNESS_MS);
-        const stampedQuote: TopQuote = {
-          ...quote,
-          receivedAt: quote.receivedAt ?? nowMs,
-          bidReceivedAt:
-            quote.bestBid > 0 && obsFresh
-              ? (quote.bidReceivedAt !== undefined ? quote.bidReceivedAt : (quote.receivedAt ?? nowMs))
-              : 0,
-          askReceivedAt:
-            quote.bestAsk > 0 && obsFresh
-              ? (quote.askReceivedAt !== undefined ? quote.askReceivedAt : (quote.receivedAt ?? nowMs))
-              : 0,
-        };
+        const stampedQuote: TopQuote = obsFresh
+          ? {
+              ...quote,
+              receivedAt: quote.receivedAt ?? nowMs,
+              bidReceivedAt:
+                quote.bestBid > 0
+                  ? (quote.bidReceivedAt !== undefined ? quote.bidReceivedAt : (quote.receivedAt ?? nowMs))
+                  : 0,
+              askReceivedAt:
+                quote.bestAsk > 0
+                  ? (quote.askReceivedAt !== undefined ? quote.askReceivedAt : (quote.receivedAt ?? nowMs))
+                  : 0,
+            }
+          : {
+              ...quote,
+              bestBid: 0,
+              bestBidSize: 0,
+              bestAsk: 0,
+              bestAskSize: 0,
+              receivedAt: quote.receivedAt ?? nowMs,
+              bidReceivedAt: 0,
+              askReceivedAt: 0,
+            };
         const existingQuote = state.quotesByCoin[quote.coin];
         const mergedQuote = mergeMonotonicTopQuote(existingQuote, stampedQuote);
         if (mergedQuote === existingQuote) return;

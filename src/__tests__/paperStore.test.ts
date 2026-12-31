@@ -630,4 +630,46 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(8);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(2);
   });
+
+  it('rejects any older exchange timestamp after reload regardless of different price (P1-14)', () => {
+    // 10-coin BTC buy limit @ 100
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 1_000,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 104,
+      executableAsk: 105,
+    });
+
+    const T = 10_000;
+    // Fill 4 @ ask 100, exchange time T -> leaves 6 resting
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 99, 100, 10, 4, 0, undefined, T);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Reload from localStorage -> persisted BTC ask record shows consumed at T (price 100)
+    usePaperStore.getState().reloadFromStorage();
+
+    // Replaying older frames at DIFFERENT price 99 (T-2, T-1, duplicate T-1) MUST leave 4/6 intact!
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 98, 99, 10, 4, 0, undefined, T - 2);
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 98, 99, 10, 4, 0, undefined, T - 1);
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 98, 99, 10, 4, 0, undefined, T - 1);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Equal-timestamp same-price duplicate at T also stays 4/6
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 99, 100, 10, 4, 0, undefined, T);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Genuinely newer eligible 4-coin ask at T+1 advances cleanly to 8 filled / 2 resting
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 98, 99, 10, 4, 0, undefined, T + 1);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(8);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(2);
+  });
 });

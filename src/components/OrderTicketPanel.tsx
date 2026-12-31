@@ -10,6 +10,7 @@ import {
   formatUsd,
   isLimitOrderMarketable,
   quantizePrice,
+  quantizeSize,
   solveMaxAffordableOrder,
   validateBracketPrices,
   type OrderType,
@@ -17,7 +18,102 @@ import {
 } from '../engine/perpMath';
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
-import { useMarketStore } from '../store/marketStore';
+import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
+import type { MarketTicker, OrderBookSnapshot, TopQuote } from '../adapters';
+
+function resolveFreshExecutableQuotes(
+  coin: string,
+  topQuote: TopQuote | null,
+  orderBook: OrderBookSnapshot | null,
+  market: MarketTicker | undefined,
+  nowMs: number,
+) {
+  const activeTopQuote = topQuote && topQuote.coin === coin ? topQuote : null;
+  const activeBook = orderBook && orderBook.coin === coin ? orderBook : null;
+
+  // Strictly observed executable quotes — NEVER fall back to markPrice, NEVER fall back to an
+  // older L2 book when a newer BBO withdrew a side, AND reject expired exchange/receipt timestamps (P1-05, P1-08)
+  const useTopQuote =
+    activeTopQuote !== null && (!activeBook || activeTopQuote.timestamp >= activeBook.timestamp);
+
+  const topExchFresh =
+    activeTopQuote !== null && isExchangeTimestampFresh(activeTopQuote.timestamp, nowMs, QUOTE_FRESHNESS_MS);
+  const topAskRecvFresh =
+    activeTopQuote !== null &&
+    (activeTopQuote.askReceivedAt !== undefined
+      ? activeTopQuote.askReceivedAt > 0 && nowMs - activeTopQuote.askReceivedAt <= QUOTE_FRESHNESS_MS
+      : activeTopQuote.receivedAt === undefined ||
+        (activeTopQuote.receivedAt > 0 && nowMs - activeTopQuote.receivedAt <= QUOTE_FRESHNESS_MS));
+  const topBidRecvFresh =
+    activeTopQuote !== null &&
+    (activeTopQuote.bidReceivedAt !== undefined
+      ? activeTopQuote.bidReceivedAt > 0 && nowMs - activeTopQuote.bidReceivedAt <= QUOTE_FRESHNESS_MS
+      : activeTopQuote.receivedAt === undefined ||
+        (activeTopQuote.receivedAt > 0 && nowMs - activeTopQuote.receivedAt <= QUOTE_FRESHNESS_MS));
+
+  const bookExchFresh =
+    activeBook !== null && isExchangeTimestampFresh(activeBook.timestamp, nowMs, QUOTE_FRESHNESS_MS);
+
+  const bestAsk = useTopQuote
+    ? topExchFresh && topAskRecvFresh && activeTopQuote.bestAsk > 0
+      ? activeTopQuote.bestAsk
+      : 0
+    : activeBook
+      ? bookExchFresh
+        ? (activeBook.asks[0]?.price ?? 0)
+        : 0
+      : market && market.bestAsk > 0
+        ? market.bestAsk
+        : 0;
+
+  const bestBid = useTopQuote
+    ? topExchFresh && topBidRecvFresh && activeTopQuote.bestBid > 0
+      ? activeTopQuote.bestBid
+      : 0
+    : activeBook
+      ? bookExchFresh
+        ? (activeBook.bids[0]?.price ?? 0)
+        : 0
+      : market && market.bestBid > 0
+        ? market.bestBid
+        : 0;
+
+  const bestAskSize = useTopQuote
+    ? bestAsk > 0
+      ? activeTopQuote.bestAskSize
+      : 0
+    : bestAsk > 0
+      ? activeBook?.asks[0]?.size
+      : 0;
+
+  const bestBidSize = useTopQuote
+    ? bestBid > 0
+      ? activeTopQuote.bestBidSize
+      : 0
+    : bestBid > 0
+      ? activeBook?.bids[0]?.size
+      : 0;
+
+  const askReceivedAt = useTopQuote
+    ? (activeTopQuote.askReceivedAt ?? activeTopQuote.receivedAt)
+    : undefined;
+  const bidReceivedAt = useTopQuote
+    ? (activeTopQuote.bidReceivedAt ?? activeTopQuote.receivedAt)
+    : undefined;
+
+  return {
+    activeTopQuote,
+    activeBook,
+    bestAsk,
+    bestBid,
+    bestAskSize,
+    bestBidSize,
+    askReceivedAt,
+    bidReceivedAt,
+    quoteTimestamp: activeTopQuote?.timestamp,
+    bookTimestamp: activeBook?.timestamp,
+  };
+}
 
 type SizeUnit = 'usd' | 'coin';
 
@@ -41,6 +137,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const markets = useMarketStore((s) => s.markets);
   const orderBook = useMarketStore((s) => s.orderBook);
   const topQuote = useMarketStore((s) => s.topQuote);
+  const quotesByCoin = useMarketStore((s) => s.quotesByCoin);
   const builderFeeBps = useBrandStore((s) => s.builderFeeBps);
 
   const activeFeed = usePaperStore((s) => s.activeFeed);
@@ -58,7 +155,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const [orderType, setOrderType] = useState<OrderType>('market');
   const [sizeUnit, setSizeUnit] = useState<SizeUnit>('usd');
   const [sizeInput, setSizeInput] = useState<string>('1000');
-  const [sizePctSlider, setSizePctSlider] = useState<number>(0);
+  const [activePct, setActivePct] = useState<number | null>(null);
   const [limitPriceInput, setLimitPriceInput] = useState<string>('');
   const [leverage, setLeverage] = useState<number>(10);
   const [tpslExpanded, setTpslExpanded] = useState<boolean>(false);
@@ -81,34 +178,12 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const singleTierMaxNotionalUsd = market?.singleTierMaxNotionalUsd;
   const lastPrice = market?.lastPrice ?? market?.markPrice ?? 0;
 
-  const activeTopQuote = topQuote && topQuote.coin === activeCoin ? topQuote : null;
-  const activeBook = orderBook && orderBook.coin === activeCoin ? orderBook : null;
-
-  // Strictly observed executable quotes — NEVER fall back to markPrice AND NEVER fall back to an
-  // older L2 book when a newer BBO explicitly withdrew a side (bestAsk === 0 or bestBid === 0) (P1-05)
-  const useTopQuote =
-    activeTopQuote !== null && (!activeBook || activeTopQuote.timestamp >= activeBook.timestamp);
-
-  const bestAsk = useTopQuote
-    ? activeTopQuote.bestAsk
-    : activeBook
-      ? (activeBook.asks[0]?.price ?? 0)
-      : market && market.bestAsk > 0
-        ? market.bestAsk
-        : 0;
-  const bestBid = useTopQuote
-    ? activeTopQuote.bestBid
-    : activeBook
-      ? (activeBook.bids[0]?.price ?? 0)
-      : market && market.bestBid > 0
-        ? market.bestBid
-        : 0;
-  const bestAskSize = useTopQuote
-    ? activeTopQuote.bestAskSize
-    : activeBook?.asks[0]?.size;
-  const bestBidSize = useTopQuote
-    ? activeTopQuote.bestBidSize
-    : activeBook?.bids[0]?.size;
+  const effectiveTopQuote =
+    (topQuote && topQuote.coin === activeCoin ? topQuote : quotesByCoin[activeCoin]) ?? null;
+  const {
+    bestAsk,
+    bestBid,
+  } = resolveFreshExecutableQuotes(activeCoin, effectiveTopQuote, orderBook, market, Date.now());
 
   const marketExecPrice = side === 'long' ? bestAsk : bestBid;
   const missingExecutableSide = orderType === 'market' && marketExecPrice <= 0;
@@ -127,6 +202,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       setLimitPriceInput('');
       setTpInput('');
       setSlInput('');
+      setActivePct(null);
       setFeedback(null);
     }
   }, [activeCoin]);
@@ -165,8 +241,9 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const coinFieldValue = useMemo(() => {
     if (sizeUnit === 'coin') return sizeInput;
     if (sizeUsd <= 0 || executionPrice <= 0) return '';
-    const coins = sizeUsd / executionPrice;
-    return Number(coins.toFixed(Math.min(6, szDecimals))).toString();
+    // Use exact executable floored lot quantization matching preview & submission (v0.2 UI P2-2)
+    const coins = quantizeSize(sizeUsd / executionPrice, szDecimals);
+    return coins > 0 ? coins.toString() : '0';
   }, [sizeUnit, sizeInput, sizeUsd, executionPrice, szDecimals]);
 
   const activePosition = positions[activeCoin] ?? null;
@@ -235,7 +312,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
 
   // Exact fee- and step-aware sizing solver using unified marketability check (P2-05)
   const handleQuickPct = (pct: number) => {
-    setSizePctSlider(pct);
+    setActivePct(pct > 0 ? pct : null);
     if (pct <= 0) {
       setSizeInput('0');
       return;
@@ -314,7 +391,31 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       return;
     }
 
+    // Re-validate symbol, side, exchange observation age, and receipt age right at submission time (P1-08)
+    const submitNowMs = Date.now();
+    const liveMarketState = useMarketStore.getState();
+    const liveTopQuote =
+      (liveMarketState.topQuote && liveMarketState.topQuote.coin === activeCoin
+        ? liveMarketState.topQuote
+        : liveMarketState.quotesByCoin[activeCoin]) ?? null;
+    const liveQuotes = resolveFreshExecutableQuotes(
+      activeCoin,
+      liveTopQuote,
+      liveMarketState.orderBook,
+      liveMarketState.markets[activeCoin],
+      submitNowMs,
+    );
+    const submitMarketExecPrice = side === 'long' ? liveQuotes.bestAsk : liveQuotes.bestBid;
+    const submitQuoteReceivedAt = side === 'long' ? liveQuotes.askReceivedAt : liveQuotes.bidReceivedAt;
+
     if (orderType === 'market') {
+      if (submitMarketExecPrice <= 0) {
+        setFeedback({
+          kind: 'err',
+          text: `Waiting for fresh ${side === 'long' ? 'Ask' : 'Bid'} quote on ${activeCoin}`,
+        });
+        return;
+      }
       const res = placeMarketOrder({
         coin: activeCoin,
         side,
@@ -323,28 +424,33 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         maxLeverage,
         szDecimals,
         singleTierMaxNotionalUsd,
-        executionPrice: marketExecPrice,
+        executionPrice: submitMarketExecPrice,
         builderFeeBps,
         tpPrice: parsedTp,
         slPrice: parsedSl,
+        quoteTimestamp: liveQuotes.quoteTimestamp,
+        quoteReceivedAt: submitQuoteReceivedAt,
       });
       if (!res.ok) {
         setFeedback({ kind: 'err', text: res.error ?? 'Order rejected' });
       } else {
         setFeedback({
           kind: 'ok',
-          text: `Filled ${side.toUpperCase()} ${activeCoin} @ $${formatPrice(marketExecPrice, szDecimals)}`,
+          text: `Filled ${side.toUpperCase()} ${activeCoin} @ $${formatPrice(submitMarketExecPrice, szDecimals)}`,
         });
       }
       return;
     }
 
     const limPx = parseFloat(limitPriceInput);
+    const submitBookFresh =
+      liveQuotes.activeBook !== null &&
+      isExchangeTimestampFresh(liveQuotes.activeBook.timestamp, submitNowMs, QUOTE_FRESHNESS_MS);
     const oppositeBookLevels =
-      activeBook
+      liveQuotes.activeBook && submitBookFresh
         ? side === 'long'
-          ? activeBook.asks.map((l) => ({ price: l.price, size: l.size }))
-          : activeBook.bids.map((l) => ({ price: l.price, size: l.size }))
+          ? liveQuotes.activeBook.asks.map((l) => ({ price: l.price, size: l.size }))
+          : liveQuotes.activeBook.bids.map((l) => ({ price: l.price, size: l.size }))
         : undefined;
 
     const res = placeLimitOrder({
@@ -359,12 +465,13 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       builderFeeBps,
       tpPrice: parsedTp,
       slPrice: parsedSl,
-      executableBid: bestBid,
-      executableAsk: bestAsk,
-      executableBidSize: bestBidSize,
-      executableAskSize: bestAskSize,
-      quoteTimestamp: activeTopQuote?.timestamp,
-      bookTimestamp: activeBook?.timestamp,
+      executableBid: liveQuotes.bestBid,
+      executableAsk: liveQuotes.bestAsk,
+      executableBidSize: liveQuotes.bestBidSize,
+      executableAskSize: liveQuotes.bestAskSize,
+      quoteTimestamp: liveQuotes.quoteTimestamp,
+      quoteReceivedAt: submitQuoteReceivedAt,
+      bookTimestamp: submitBookFresh ? liveQuotes.bookTimestamp : undefined,
       oppositeBookLevels,
     });
     if (!res.ok) {
@@ -415,6 +522,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
               data-testid="reset-paper-btn"
               onClick={() => {
                 resetAccount();
+                setActivePct(null);
                 setFeedback({
                   kind: 'ok',
                   text: `${activeFeed === 'live' ? 'Live' : 'Demo'} paper account reset to $10,000.00`,
@@ -558,6 +666,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
                   onChange={(e) => {
                     setSizeUnit('usd');
                     setSizeInput(e.target.value);
+                    setActivePct(null);
                   }}
                   placeholder="0.00"
                   className="font-mono-num h-[34px] w-full rounded-lg px-2.5 text-xs outline-none transition-colors focus:border-[var(--accent)]"
@@ -586,6 +695,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
                   onChange={(e) => {
                     setSizeUnit('coin');
                     setSizeInput(e.target.value);
+                    setActivePct(null);
                   }}
                   placeholder="0.0000"
                   className="font-mono-num h-[34px] w-full rounded-lg px-2.5 text-xs outline-none transition-colors focus:border-[var(--accent)]"
@@ -609,6 +719,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
                     onClick={() => {
                       setSizeUnit('usd');
                       setSizeInput(String(chip.value));
+                      setActivePct(null);
                     }}
                     className="font-mono-num rounded-md py-1 text-[10px] font-medium transition-colors"
                     style={{
@@ -623,42 +734,55 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
               })}
             </div>
 
-            {/* 5-stop Stepped % Slider + Quick % Stops */}
+            {/* 5-stop Stepped % Slider (0/25/50/75/100) + Quick % Stops */}
             <div className="space-y-1 pt-0.5">
               <div className="relative flex items-center py-1">
                 <div
                   className="pointer-events-none absolute inset-x-0 flex justify-between px-1"
                   aria-hidden="true"
                 >
-                  {SLIDER_STOPS.map((stop) => (
-                    <span
-                      key={stop}
-                      className="h-2 w-2 rounded-full transition-colors"
-                      style={{
-                        backgroundColor: sizePctSlider >= stop && sizePctSlider > 0 ? 'var(--accent)' : 'var(--border-strong)',
-                      }}
-                    />
-                  ))}
+                  {SLIDER_STOPS.map((stop) => {
+                    const sliderVal =
+                      activePct !== null && SLIDER_STOPS.includes(activePct as (typeof SLIDER_STOPS)[number])
+                        ? activePct
+                        : 0;
+                    return (
+                      <span
+                        key={stop}
+                        className="h-2 w-2 rounded-full transition-colors"
+                        style={{
+                          backgroundColor:
+                            sliderVal >= stop && sliderVal > 0 ? 'var(--accent)' : 'var(--border-strong)',
+                        }}
+                      />
+                    );
+                  })}
                 </div>
                 <input
                   aria-label="Order size percentage"
+                  data-testid="size-pct-slider"
                   type="range"
                   min={0}
                   max={100}
-                  step={5}
-                  value={sizePctSlider}
+                  step={25}
+                  value={
+                    activePct !== null && SLIDER_STOPS.includes(activePct as (typeof SLIDER_STOPS)[number])
+                      ? activePct
+                      : 0
+                  }
                   onChange={(e) => handleQuickPct(Number(e.target.value))}
                   className="ph-slider relative z-10 w-full"
                 />
               </div>
               <div className="grid grid-cols-4 gap-1">
                 {[10, 25, 50, 100].map((pct) => {
-                  const active = sizePctSlider === pct;
+                  const active = activePct === pct;
                   return (
                     <button
                       key={pct}
                       type="button"
                       data-testid={`size-pct-${pct}`}
+                      aria-pressed={active}
                       onClick={() => handleQuickPct(pct)}
                       className="font-mono-num rounded-md py-0.5 text-[10px] font-medium transition-colors"
                       style={{

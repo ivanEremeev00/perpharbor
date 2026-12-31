@@ -124,6 +124,10 @@ export interface PlaceMarketOrderInput {
   builderFeeBps: number;
   tpPrice?: number | null;
   slPrice?: number | null;
+  /** Exchange observation timestamp of the executable quote (P1-08) */
+  quoteTimestamp?: number;
+  /** Local receipt timestamp of the executable quote side (P1-08) */
+  quoteReceivedAt?: number;
   feed?: FeedMode;
 }
 
@@ -147,6 +151,8 @@ export interface PlaceLimitOrderInput {
   executableAskSize?: number;
   /** Timestamp of executable BBO quote */
   quoteTimestamp?: number;
+  /** Local receipt timestamp of the executable quote side (P1-08) */
+  quoteReceivedAt?: number;
   /** Timestamp of oppositeBookLevels L2 snapshot */
   bookTimestamp?: number;
   /** Optional L2 depth levels on the opposite side for realistic marketable-limit sweeps */
@@ -1006,14 +1012,18 @@ function getRemainingObservedLiquidity(
   const key = consumedKey(coin, quoteSide);
   const prior = consumedQuotes[key];
   if (!prior) return reportedSize;
-  if (exchangeTs > prior.exchangeTs || prior.price !== price) {
+  // Reject ANY older exchange timestamp below the persisted side's timestamp regardless of price (P1-14)
+  if (exchangeTs < prior.exchangeTs) {
+    return 0;
+  }
+  if (exchangeTs > prior.exchangeTs) {
     return reportedSize;
   }
-  if (exchangeTs === prior.exchangeTs && prior.price === price) {
+  // Equal timestamp: deduplicate exact same price; allow distinct price levels within same snapshot
+  if (prior.price === price) {
     return subtractSizeCoins(reportedSize, prior.consumedCoins, szDecimals);
   }
-  // Older exchangeTs than already consumed -> 0 remaining
-  return 0;
+  return reportedSize;
 }
 
 function withRecordedConsumedLiquidity(
@@ -1112,6 +1122,20 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
     }
 
+    // Re-validate quote exchange observation age and receipt age at submission time (P1-08)
+    const nowMs = Date.now();
+    if (!isQuoteTimestampFreshForExecution(input.quoteTimestamp, nowMs)) {
+      return { ok: false, error: 'Executable quote expired — waiting for fresh quote' };
+    }
+    if (
+      input.quoteReceivedAt !== undefined &&
+      (!Number.isFinite(input.quoteReceivedAt) ||
+        input.quoteReceivedAt <= 0 ||
+        nowMs - input.quoteReceivedAt > QUOTE_EXCHANGE_FRESHNESS_MS)
+    ) {
+      return { ok: false, error: 'Executable quote expired — waiting for fresh quote' };
+    }
+
     const maxLeverage = isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40;
     const szDecimals = isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4;
     const tp = sanitizeNullablePrice(input.tpPrice);
@@ -1172,16 +1196,34 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
 
     // Detect whether this limit order is immediately marketable using unified helper (P1-14, P2-05)
+    // AND re-validate quote observation/receipt freshness at submission time (P1-08):
+    // expired executable quotes MUST produce zero immediate fills!
+    const nowMs = Date.now();
+    const quoteTsToCheck =
+      typeof input.quoteTimestamp === 'number' && typeof input.bookTimestamp === 'number'
+        ? Math.max(input.quoteTimestamp, input.bookTimestamp)
+        : (input.quoteTimestamp ?? input.bookTimestamp);
+    const quoteExchFresh = isQuoteTimestampFreshForExecution(quoteTsToCheck, nowMs);
+    const quoteRecvFresh =
+      input.quoteReceivedAt === undefined ||
+      (Number.isFinite(input.quoteReceivedAt) &&
+        input.quoteReceivedAt > 0 &&
+        nowMs - input.quoteReceivedAt <= QUOTE_EXCHANGE_FRESHNESS_MS);
+    const quoteFreshForImmediateFill = quoteExchFresh && quoteRecvFresh;
+
+    const freshExecutableBid = quoteFreshForImmediateFill ? input.executableBid : 0;
+    const freshExecutableAsk = quoteFreshForImmediateFill ? input.executableAsk : 0;
+
     const execPrice =
       input.side === 'long'
-        ? (isFinitePositive(input.executableAsk) ? input.executableAsk : 0)
-        : (isFinitePositive(input.executableBid) ? input.executableBid : 0);
+        ? (isFinitePositive(freshExecutableAsk) ? freshExecutableAsk : 0)
+        : (isFinitePositive(freshExecutableBid) ? freshExecutableBid : 0);
 
     const isMarketable = isLimitOrderMarketable(
       input.side,
       limitPrice,
-      input.executableBid,
-      input.executableAsk,
+      freshExecutableBid,
+      freshExecutableAsk,
     );
 
     const storedTierCap: number | null =

@@ -439,9 +439,9 @@ export function ChartPanel() {
         {activeBar && (
           <div
             data-testid="chart-ohlcv-overlay"
-            className="pointer-events-none absolute left-2.5 top-2 z-10 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-md px-2 py-0.5 font-mono-num text-[11px]"
+            className="pointer-events-none absolute left-2 top-1.5 z-10 flex max-w-[calc(100%-64px)] flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md px-2 py-0.5 font-mono-num text-[10px] sm:left-2.5 sm:top-2 sm:gap-x-2.5 sm:text-[11px]"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--bg-well) 78%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--bg-well) 82%, transparent)',
             }}
           >
             <span style={{ color: 'var(--text-muted)' }}>
@@ -457,13 +457,13 @@ export function ChartPanel() {
               C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close, szDecimals)}</span>
             </span>
             <span
-              className="hidden sm:inline"
+              data-testid="chart-ohlcv-delta"
               style={{ color: barDeltaPct >= 0 ? 'var(--long)' : 'var(--short)' }}
             >
               {formatPct(barDeltaPct)}
             </span>
             {activeBar.volume !== undefined && (
-              <span className="hidden md:inline" style={{ color: 'var(--text-muted)' }}>
+              <span data-testid="chart-ohlcv-volume" style={{ color: 'var(--text-muted)' }}>
                 V{' '}
                 <span style={{ color: 'var(--text-secondary)' }}>
                   {activeBar.volume >= 1000
