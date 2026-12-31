@@ -12,7 +12,6 @@ export function App() {
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= DESKTOP_BREAKPOINT : true,
   );
-  const [layoutResetNonce, setLayoutResetNonce] = useState(0);
 
   const themeId = useBrandStore((s) => s.themeId);
   const accentColor = useBrandStore((s) => s.accentColor);
@@ -44,15 +43,8 @@ export function App() {
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
     >
-      <Header
-        isDesktop={isDesktop}
-        onResetLayout={() => setLayoutResetNonce((n) => n + 1)}
-      />
-      {isDesktop ? (
-        <DesktopWorkspace resetNonce={layoutResetNonce} />
-      ) : (
-        <MobileWorkspace />
-      )}
+      <Header isDesktop={isDesktop} />
+      {isDesktop ? <DesktopWorkspace /> : <MobileWorkspace />}
       <BrandDrawer />
     </div>
   );

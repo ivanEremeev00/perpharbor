@@ -156,6 +156,56 @@ body,
   border-bottom: none;
   box-shadow: inset 0 -1px 0 var(--border-hairline);
   align-items: center;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dockview-theme-perpharbor .dv-tabs-and-actions-container *,
+.dockview-theme-perpharbor .dv-void-container {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dockview-theme-perpharbor .dv-void-container {
+  align-self: stretch;
+}
+
+[data-locked='false'] .dv-void-container { cursor: grab; }
+[data-locked='false'] .dv-void-container:active { cursor: grabbing; }
+
+html.perpharbor-dragging,
+html.perpharbor-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+.ph-drop-preview:not([hidden]) {
+  position: fixed;
+  z-index: 45;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border: 2px solid var(--accent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+.ph-drop-preview::after {
+  content: attr(data-label);
+  padding: 5px 12px;
+  border-radius: 999px;
+  color: var(--accent-contrast);
+  background: var(--accent);
+  box-shadow: var(--shadow-float);
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+/* Dockview keeps its native hit targets and commit path under the labeled preview. */
+.dockview-theme-perpharbor .dv-drop-target-selection,
+.dockview-theme-perpharbor .dv-drop-target-anchor {
+  opacity: 0;
 }
 
 .dockview-theme-perpharbor .dv-tabs-container {

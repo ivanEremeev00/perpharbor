@@ -17,7 +17,7 @@ A clean-room, production-grade, MIT-licensed starter kit for launching branded *
   - Separate persisted `$10,000` paper accounts per feed source (`Live HL` vs `Demo`) — switching feeds or experiencing a live outage never liquidates or settles Live paper positions at Demo prices.
   - Hyperliquid single-tier isolated liquidation math (`mmr = 1 / (2 * maxLeverage)` with side-specific denominator), Hyperliquid Tier-0 fee schedule (`4.5 bps` taker / `1.5 bps` maker + optional `0–10 bps` builder fee), strict side/entry TP/SL bracket validation with gap-through fill pricing, marketable-limit immediate taker execution, FIFO price-time priority for resting limits with snapshotted fee terms, atomic preflighted Reverse, and unified isolated close settlement.
 - **Full Institutional Trade Screen:**
-  - Desktop (`>= 900px`): Draggable/resizable `dockview` 4-panel workspace persisted to `localStorage` with 1-click Reset Layout.
+  - Desktop (`>= 900px`): Drag a panel tab or its header to dock it. Chart stays visible. The **Layout** menu switches between Standard, Left Ticket, and Focus Chart, locks the workspace, or resets the selected preset. The layout is saved locally.
   - Mobile (`< 900px`): Zero-overflow tabbed layout (`Chart`, `Order Book`, `Trade`, `Positions`) with cross-tab click-to-limit handoff.
 
 ## Quick Start

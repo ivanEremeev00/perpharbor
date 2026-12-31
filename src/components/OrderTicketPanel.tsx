@@ -16,7 +16,7 @@ import {
   type OrderType,
   type Side,
 } from '../engine/perpMath';
-import { reconcileObservedLevels, usePaperStore } from '../engine/paperStore';
+import { remainingMarketDepth, usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
 import type { MarketTicker, OrderBookSnapshot, TopQuote } from '../adapters';
@@ -107,7 +107,7 @@ function resolveFreshExecutableQuotes(
 
   return {
     activeTopQuote,
-    activeBook,
+    activeBook: bookExchFresh ? activeBook : null,
     bestAsk,
     bestBid,
     bestAskSize,
@@ -147,6 +147,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
 
   const activeFeed = usePaperStore((s) => s.activeFeed);
   const liveExecutionPaused = usePaperStore((s) => s.liveExecutionPaused);
+  const consumedQuotes = usePaperStore((s) => s.accounts[s.activeFeed].consumedQuotes);
   const cashBalance = usePaperStore((s) => s.cashBalance);
   const positions = usePaperStore((s) => s.positions);
   const openOrders = usePaperStore((s) => s.openOrders);
@@ -269,27 +270,17 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   // buy/sell orders crossing $1.00 at level 2 match paperStore's exact sweep minimum (P2)
   const previewExecutableLevels = useMemo(() => {
     if (orderType !== 'market' || marketExecPrice <= 0) return undefined;
-    const nowMs = Date.now();
-    const bookFresh =
-      previewActiveBook !== null &&
-      isExchangeTimestampFresh(previewActiveBook.timestamp, nowMs, QUOTE_FRESHNESS_MS);
-    const oppositeBookLevels =
-      previewActiveBook && bookFresh
-        ? side === 'long'
-          ? previewActiveBook.asks.map((l) => ({ price: l.price, size: l.size }))
-          : previewActiveBook.bids.map((l) => ({ price: l.price, size: l.size }))
-        : undefined;
-    const requestedCoins =
-      sizeUsd > 0 && marketExecPrice > 0 ? quantizeSize(sizeUsd / marketExecPrice, szDecimals) : 0;
-    const { levels } = reconcileObservedLevels({
+    const oppositeBookLevels = side === 'long' ? previewActiveBook?.asks : previewActiveBook?.bids;
+    const requestedCoins = quantizeSize(sizeUsd / marketExecPrice, szDecimals);
+    const { levels } = remainingMarketDepth({
       side,
       topQuotePrice: marketExecPrice,
       topQuoteSize: side === 'long' ? bestAskSize : bestBidSize,
       quoteTimestamp: previewQuoteTs,
-      bookTimestamp: bookFresh ? previewBookTs : undefined,
+      bookTimestamp: previewActiveBook ? previewBookTs : undefined,
       oppositeBookLevels,
       requestedCoins,
-    });
+    }, consumedQuotes, activeCoin, szDecimals);
     return levels;
   }, [
     orderType,
@@ -300,6 +291,8 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     previewActiveBook,
     previewQuoteTs,
     previewBookTs,
+    consumedQuotes,
+    activeCoin,
     sizeUsd,
     szDecimals,
   ]);
@@ -465,15 +458,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     );
     const submitMarketExecPrice = side === 'long' ? liveQuotes.bestAsk : liveQuotes.bestBid;
     const submitQuoteReceivedAt = side === 'long' ? liveQuotes.askReceivedAt : liveQuotes.bidReceivedAt;
-    const submitBookFresh =
-      liveQuotes.activeBook !== null &&
-      isExchangeTimestampFresh(liveQuotes.activeBook.timestamp, submitNowMs, QUOTE_FRESHNESS_MS);
-    const oppositeBookLevels =
-      liveQuotes.activeBook && submitBookFresh
-        ? side === 'long'
-          ? liveQuotes.activeBook.asks.map((l) => ({ price: l.price, size: l.size }))
-          : liveQuotes.activeBook.bids.map((l) => ({ price: l.price, size: l.size }))
-        : undefined;
+    const oppositeBookLevels = side === 'long' ? liveQuotes.activeBook?.asks : liveQuotes.activeBook?.bids;
 
     if (orderType === 'market') {
       if (submitMarketExecPrice <= 0) {
@@ -502,7 +487,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         executableSize: side === 'long' ? liveQuotes.bestAskSize : liveQuotes.bestBidSize,
         quoteTimestamp: liveQuotes.quoteTimestamp,
         quoteReceivedAt: submitQuoteReceivedAt,
-        bookTimestamp: submitBookFresh ? liveQuotes.bookTimestamp : undefined,
+        bookTimestamp: liveQuotes.activeBook ? liveQuotes.bookTimestamp : undefined,
         oppositeBookLevels,
       });
       if (!res.ok) {
@@ -538,7 +523,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       executableAskSize: liveQuotes.bestAskSize,
       quoteTimestamp: liveQuotes.quoteTimestamp,
       quoteReceivedAt: submitQuoteReceivedAt,
-      bookTimestamp: submitBookFresh ? liveQuotes.bookTimestamp : undefined,
+      bookTimestamp: liveQuotes.activeBook ? liveQuotes.bookTimestamp : undefined,
       oppositeBookLevels,
     });
     if (!res.ok) {
@@ -557,7 +542,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-well)' }}
     >
-      <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <form onSubmit={handleSubmit} className="mx-auto flex min-h-0 w-full max-w-[420px] flex-1 flex-col overflow-hidden">
         {/* Scrollable Form Body */}
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2">
           {/* Slim 1-row Paper Account Bar */}
@@ -599,7 +584,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
               title="Reset paper account to $10,000"
             >
               <RotateCcw className="h-3 w-3" />
-              <span>Reset</span>
+              <span>Reset $10k</span>
             </button>
           </div>
 

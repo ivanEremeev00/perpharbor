@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpRight, Palette, RotateCcw } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Palette } from 'lucide-react';
 import { brandConfig, computeMonogram, sanitizeSingleLineText } from '../config/brand.config';
 import {
   formatCompactUsd,
@@ -10,13 +10,13 @@ import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { useMarketStore } from '../store/marketStore';
 import { CoinSelector } from './CoinSelector';
+import { LayoutMenu } from './LayoutMenu';
 
 interface HeaderProps {
-  onResetLayout?: () => void;
   isDesktop: boolean;
 }
 
-export function Header({ onResetLayout, isDesktop }: HeaderProps) {
+export function Header({ isDesktop }: HeaderProps) {
   const brandName = useBrandStore((s) => s.brandName);
   const setDrawerOpen = useBrandStore((s) => s.setDrawerOpen);
 
@@ -54,7 +54,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
 
   return (
     <div
-      className="shrink-0"
+      className="shrink-0 select-none"
       style={{
         backgroundColor: 'var(--bg-chrome)',
         borderBottom: '1px solid var(--border-hairline)',
@@ -141,7 +141,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
           </div>
         </div>
 
-        {/* Right: Feed toggle, Try Your Brand, quiet ghost Reset & White-Label */}
+        {/* Right: Feed toggle, Try Your Brand, Layout menu, White-Label CTA */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {/* Feed Mode Toggle */}
           <div
@@ -197,18 +197,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
             <span className="sm:hidden">Brand</span>
           </button>
 
-          {/* Quiet Ghost Reset Layout (Desktop) */}
-          {isDesktop && onResetLayout && (
-            <button
-              type="button"
-              onClick={onResetLayout}
-              title="Reset workspace layout"
-              className="ph-ghost-btn hidden h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium md:flex"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">Reset</span>
-            </button>
-          )}
+          {isDesktop && <LayoutMenu />}
 
           {/* Quiet Ghost White-Label CTA */}
           <a

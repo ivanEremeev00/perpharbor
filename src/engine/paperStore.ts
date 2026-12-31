@@ -13,12 +13,11 @@ import {
   formatPrice,
   isAtLeastMinNotionalUsd,
   isLimitOrderMarketable,
-  MIN_NOTIONAL_SCALE,
+  planMarketSweep,
   quantizePrice,
   quantizeSize,
   settleIsolatedClose,
   subtractSizeCoins,
-  toScaledNotional,
   validateBracketPrices,
   type OrderType,
   type Side,
@@ -1061,7 +1060,7 @@ function isSnapshotStaleForSide(
  *   keeping only deeper L2 levels strictly worse than BBO price (or replacing levels[0] size).
  * - Identical BBO & L2: preserve the full multi-level ladder.
  */
-export function reconcileObservedLevels(params: {
+interface ObservedDepth {
   side: Side;
   topQuotePrice: number;
   topQuoteSize?: number;
@@ -1069,7 +1068,9 @@ export function reconcileObservedLevels(params: {
   bookTimestamp?: number;
   oppositeBookLevels?: readonly BookLiquidityLevel[];
   requestedCoins: number;
-}): { levels: BookLiquidityLevel[]; effectiveQuoteTs: number | undefined } {
+}
+
+function reconcileObservedLevels(params: ObservedDepth): { levels: BookLiquidityLevel[]; effectiveQuoteTs: number | undefined } {
   const {
     side,
     topQuotePrice,
@@ -1157,6 +1158,23 @@ function getRemainingObservedLiquidity(
   const alreadyConsumed = prior.byPrice[priceKey(price)] ?? 0;
   if (alreadyConsumed <= 0) return reportedSize;
   return subtractSizeCoins(reportedSize, alreadyConsumed, szDecimals);
+}
+
+export function remainingMarketDepth(
+  depth: ObservedDepth,
+  consumedQuotes: Record<string, ConsumedQuoteEntry>,
+  coin: string,
+  szDecimals: number,
+) {
+  const { levels, effectiveQuoteTs } = reconcileObservedLevels(depth);
+  const quoteSide = depth.side === 'long' ? 'ask' : 'bid';
+  return {
+    effectiveQuoteTs,
+    levels: levels.map(({ price, size }) => ({
+      price,
+      size: getRemainingObservedLiquidity(consumedQuotes, coin, quoteSide, effectiveQuoteTs, price, size, szDecimals),
+    })).filter((level) => level.size > 0),
+  };
 }
 
 function withRecordedConsumedLiquidity(
@@ -1271,7 +1289,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       : 0;
 
     // Reconcile BBO quote vs L2 book snapshot (including equal-timestamp conflicts) (P1, P1-14)
-    const { levels: reconciledLevels, effectiveQuoteTs } = reconcileObservedLevels({
+    const { levels, effectiveQuoteTs } = remainingMarketDepth({
       side: input.side,
       topQuotePrice: input.executionPrice,
       topQuoteSize: input.executableSize,
@@ -1279,7 +1297,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       bookTimestamp: input.bookTimestamp,
       oppositeBookLevels: input.oppositeBookLevels,
       requestedCoins,
-    });
+    }, s.accounts[feed].consumedQuotes, input.coin, szDecimals);
 
     // Re-validate quote exchange observation age and receipt age at submission time (P1-08)
     const nowMs = Date.now();
@@ -1309,43 +1327,11 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Executable quote is older than last filled snapshot — waiting for newer quote' };
     }
 
-    // Apply the shared remaining per-price liquidity filter to every reconciled level (P1-14)
-    const eligibleLevels = reconciledLevels
-      .map((lvl) => ({
-        ...lvl,
-        size: getRemainingObservedLiquidity(
-          working.consumedQuotes,
-          input.coin,
-          quoteSide,
-          effectiveQuoteTs,
-          lvl.price,
-          lvl.size,
-          szDecimals,
-        ),
-      }))
-      .filter((lvl) => lvl.size > 0);
-
-    if (eligibleLevels.length === 0) {
-      return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
-    }
-
-    // Plan constituent lot fills and enforce the inclusive $1.00 minimum at 8-decimal integer precision (P2-1, P2)
-    const plannedFills: { price: number; coins: number }[] = [];
-    let planRemaining = requestedCoins;
-    let plannedNotionalScaled = 0;
-    for (const level of eligibleLevels) {
-      if (planRemaining <= 0) break;
-      const sliceCoins = quantizeSize(Math.min(planRemaining, level.size), szDecimals);
-      if (sliceCoins <= 0) continue;
-      plannedFills.push({ price: level.price, coins: sliceCoins });
-      plannedNotionalScaled += toScaledNotional(sliceCoins * level.price);
-      planRemaining = subtractSizeCoins(planRemaining, sliceCoins, szDecimals);
-    }
-
+    const { fills: plannedFills, meetsMinimum } = planMarketSweep(levels, requestedCoins, szDecimals);
     if (plannedFills.length === 0) {
       return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
     }
-    if (plannedNotionalScaled < MIN_NOTIONAL_SCALE) {
+    if (!meetsMinimum) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
 

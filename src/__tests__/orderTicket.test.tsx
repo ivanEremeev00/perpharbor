@@ -561,6 +561,8 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
     const btnExact = screen.getByTestId('submit-order-btn') as HTMLButtonElement;
     expect(btnExact.disabled).toBe(false);
     fireEvent.click(btnExact);
+    // Both asks are consumed at this timestamp; a second buy has no executable depth.
+    expect(btnExact.disabled).toBe(true);
     expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(5);
     expect(usePaperStore.getState().tradeHistory.reduce((a, f) => a + f.feeUsd, 0)).toBeCloseTo(
       0.00045,

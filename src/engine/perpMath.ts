@@ -19,9 +19,9 @@ export interface FeeBreakdown {
   totalBps: number;
 }
 
-export const MIN_NOTIONAL_SCALE = 1e8; // 8-decimal fixed scale: 1e8 === $1.00 exact
+const MIN_NOTIONAL_SCALE = 1e8; // 8-decimal fixed scale: 1e8 === $1.00 exact
 
-export function toScaledNotional(notionalUsd: number): number {
+function toScaledNotional(notionalUsd: number): number {
   if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) return 0;
   return Math.round(notionalUsd * MIN_NOTIONAL_SCALE);
 }
@@ -453,6 +453,33 @@ export function solveMaxAffordableOrder(params: {
   return { sizeCoins, notionalUsd };
 }
 
+/** Plan quantized fills from remaining depth, rounding each fill exactly as the ledger does. */
+export function planMarketSweep(
+  levels: readonly { price: number; size: number }[],
+  requestedCoins: number,
+  szDecimals: number,
+) {
+  const fills: { price: number; coins: number }[] = [];
+  let remaining = requestedCoins;
+  let notionalUsd = 0;
+  let scaledNotional = 0;
+  for (const { price, size } of levels) {
+    if (remaining <= 0) break;
+    if (!isFinitePositive(price) || !isFinitePositive(size)) continue;
+    const coins = quantizeSize(Math.min(remaining, size), szDecimals);
+    if (coins <= 0) continue;
+    fills.push({ price, coins });
+    remaining = subtractSizeCoins(remaining, coins, szDecimals);
+    notionalUsd += price * coins;
+    scaledNotional += toScaledNotional(price * coins);
+  }
+  return {
+    fills, notionalUsd,
+    sizeCoins: subtractSizeCoins(requestedCoins, remaining, szDecimals),
+    meetsMinimum: scaledNotional >= MIN_NOTIONAL_SCALE,
+  };
+}
+
 export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const maxLeverage = isFinitePositive(input.maxLeverage ?? 40) ? (input.maxLeverage ?? 40) : 40;
   const leverage = clampLeverage(input.leverage, maxLeverage);
@@ -474,44 +501,13 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const coinRefPrice = input.orderType === 'limit' ? quantizedLimit : effectivePrice;
   const requestedCoins = coinRefPrice > 0 ? quantizeSize(rawSizeUsd / coinRefPrice, szDecimals) : 0;
 
-  // For Market orders with observed depth levels, compute the true multi-level executable
-  // notional & VWAP at 8-decimal integer precision so buys/sells crossing two levels match submission (P2)
-  let sizeCoins = requestedCoins;
-  let notionalUsd = sizeCoins * effectivePrice;
-  let previewExecPrice = effectivePrice;
-  let meetsMinNotional = isAtLeastMinNotionalUsd(notionalUsd);
-
-  if (
-    input.orderType === 'market' &&
-    requestedCoins > 0 &&
-    input.executableLevels &&
-    input.executableLevels.length > 0
-  ) {
-    let rem = requestedCoins;
-    let sweptCoins = 0;
-    let sweptNotionalUsd = 0;
-    let sweptNotionalScaled = 0;
-    for (const lvl of input.executableLevels) {
-      if (rem <= 0) break;
-      if (!isFinitePositive(lvl.price) || !isFinitePositive(lvl.size)) continue;
-      const slice = quantizeSize(Math.min(rem, lvl.size), szDecimals);
-      if (slice <= 0) continue;
-      sweptCoins = addSizeCoins(sweptCoins, slice, szDecimals);
-      sweptNotionalUsd += slice * lvl.price;
-      sweptNotionalScaled += toScaledNotional(slice * lvl.price);
-      rem = subtractSizeCoins(rem, slice, szDecimals);
-    }
-    if (sweptCoins > 0) {
-      sizeCoins = sweptCoins;
-      notionalUsd = sweptNotionalUsd;
-      previewExecPrice = sweptNotionalUsd / sweptCoins;
-      meetsMinNotional = sweptNotionalScaled >= MIN_NOTIONAL_SCALE;
-    } else {
-      sizeCoins = 0;
-      notionalUsd = 0;
-      meetsMinNotional = false;
-    }
-  }
+  const sweep = input.orderType === 'market' && input.executableLevels
+    ? planMarketSweep(input.executableLevels, requestedCoins, szDecimals)
+    : undefined;
+  const sizeCoins = sweep?.sizeCoins ?? requestedCoins;
+  const notionalUsd = sweep?.notionalUsd ?? sizeCoins * effectivePrice;
+  const previewExecPrice = sweep && sizeCoins > 0 ? notionalUsd / sizeCoins : effectivePrice;
+  const meetsMinNotional = sweep?.meetsMinimum ?? isAtLeastMinNotionalUsd(notionalUsd);
 
   const exchangeBps =
     input.orderType === 'limit' && !isMarketableLimit
