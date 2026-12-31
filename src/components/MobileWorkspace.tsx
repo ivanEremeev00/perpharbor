@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import type { Side } from '../engine/perpMath';
 import { usePaperStore } from '../engine/paperStore';
+import { useMarketStore } from '../store/marketStore';
 import { BottomDockPanel } from './BottomDockPanel';
 import { ChartPanel } from './ChartPanel';
 import { OrderBookPanel } from './OrderBookPanel';
@@ -9,6 +11,8 @@ type MobileTab = 'chart' | 'book' | 'trade' | 'positions';
 
 export function MobileWorkspace() {
   const [activeTab, setActiveTab] = useState<MobileTab>('chart');
+  const [preferredTradeSide, setPreferredTradeSide] = useState<{ side: Side; nonce: number } | null>(null);
+  const activeCoin = useMarketStore((s) => s.activeCoin);
   const posCount = usePaperStore((s) => Object.keys(s.positions).length);
 
   const tabs: { id: MobileTab; label: string }[] = [
@@ -18,18 +22,25 @@ export function MobileWorkspace() {
     { id: 'positions', label: `Positions (${posCount})` },
   ];
 
+  const handleQuickTrade = (side: Side) => {
+    setPreferredTradeSide((prev) => ({ side, nonce: (prev?.nonce ?? 0) + 1 }));
+    setActiveTab('trade');
+  };
+
+  const showQuickBar = activeTab === 'chart' || activeTab === 'book';
+
   return (
     <div
       data-testid="mobile-workspace"
       className="flex min-h-0 w-full flex-1 flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-canvas)' }}
     >
-      {/* Mobile Tab Switcher */}
+      {/* Sleek 36px Underlined Mobile Tab Bar */}
       <div
-        className="grid shrink-0 grid-cols-4 gap-1 px-2 py-1.5"
+        className="grid h-9 shrink-0 grid-cols-4 px-2"
         style={{
-          backgroundColor: 'var(--bg-panel)',
-          borderBottom: '1px solid var(--border-subtle)',
+          backgroundColor: 'var(--bg-chrome)',
+          borderBottom: '1px solid var(--border-hairline)',
         }}
       >
         {tabs.map((t) => {
@@ -40,11 +51,10 @@ export function MobileWorkspace() {
               type="button"
               data-testid={`mobile-tab-${t.id}`}
               onClick={() => setActiveTab(t.id)}
-              className="truncate rounded py-1.5 text-[11px] font-semibold transition-colors"
+              className="-mb-px flex items-center justify-center truncate text-[12px] font-medium transition-colors"
               style={{
-                backgroundColor: active ? 'var(--bg-hover)' : 'transparent',
-                color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                border: active ? '1px solid var(--border-strong)' : '1px solid transparent',
+                color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                borderBottom: active ? '2px solid var(--accent)' : '2px solid transparent',
               }}
             >
               {t.label}
@@ -59,9 +69,46 @@ export function MobileWorkspace() {
         {activeTab === 'book' && (
           <OrderBookPanel onPricePicked={() => setActiveTab('trade')} />
         )}
-        {activeTab === 'trade' && <OrderTicketPanel />}
+        {activeTab === 'trade' && (
+          <OrderTicketPanel
+            initialSide={preferredTradeSide?.side}
+            initialSideNonce={preferredTradeSide?.nonce}
+          />
+        )}
         {activeTab === 'positions' && <BottomDockPanel />}
       </div>
+
+      {/* Sticky Bottom 52px Thumb Bar on Chart & Order Book tabs */}
+      {showQuickBar && (
+        <div
+          data-testid="mobile-quick-trade-bar"
+          className="grid h-[52px] shrink-0 grid-cols-2 gap-2 px-3 py-1.5"
+          style={{
+            backgroundColor: 'var(--bg-chrome)',
+            borderTop: '1px solid var(--border-hairline)',
+            paddingBottom: 'max(6px, env(safe-area-inset-bottom))',
+          }}
+        >
+          <button
+            type="button"
+            data-testid="mobile-quick-long"
+            onClick={() => handleQuickTrade('long')}
+            className="flex h-full items-center justify-center rounded-lg text-xs font-semibold text-white transition-opacity active:opacity-90"
+            style={{ backgroundColor: 'var(--long)' }}
+          >
+            Long {activeCoin}
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-quick-short"
+            onClick={() => handleQuickTrade('short')}
+            className="flex h-full items-center justify-center rounded-lg text-xs font-semibold text-white transition-opacity active:opacity-90"
+            style={{ backgroundColor: 'var(--short)' }}
+          >
+            Short {activeCoin}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

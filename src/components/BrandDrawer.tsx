@@ -53,28 +53,32 @@ export function BrandDrawer() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end"
-      style={{ backgroundColor: 'rgba(0, 0, 0, 0.55)' }}
+      className="fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]"
+      style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}
       onClick={() => setDrawerOpen(false)}
     >
       <aside
         data-testid="brand-drawer"
-        className="flex h-full w-full max-w-[400px] flex-col overflow-hidden shadow-2xl"
+        className="flex h-full w-full max-w-[400px] flex-col overflow-hidden"
         style={{
-          backgroundColor: 'var(--bg-panel)',
+          backgroundColor: 'var(--bg-well)',
           borderLeft: '1px solid var(--border-strong)',
+          boxShadow: 'var(--shadow-float)',
         }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div
           className="flex items-center justify-between px-4 py-3"
-          style={{ borderBottom: '1px solid var(--border-subtle)' }}
+          style={{
+            backgroundColor: 'var(--bg-chrome)',
+            borderBottom: '1px solid var(--border-hairline)',
+          }}
         >
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4" style={{ color: 'var(--accent)' }} />
             <div>
-              <h2 className="text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
+              <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
                 Try Your Brand
               </h2>
               <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -87,8 +91,7 @@ export function BrandDrawer() {
             aria-label="Close brand panel"
             data-testid="brand-drawer-close"
             onClick={() => setDrawerOpen(false)}
-            className="rounded p-1.5 transition-colors"
-            style={{ color: 'var(--text-secondary)', backgroundColor: 'var(--bg-elevated)' }}
+            className="ph-ghost-btn rounded-lg p-1.5"
           >
             <X className="h-4 w-4" />
           </button>
@@ -100,7 +103,7 @@ export function BrandDrawer() {
           <div className="space-y-1.5">
             <label
               htmlFor="brand-name-input"
-              className="block text-[11px] font-semibold uppercase tracking-wider"
+              className="block text-[11px] font-medium"
               style={{ color: 'var(--text-secondary)' }}
             >
               Exchange / Terminal Name
@@ -113,10 +116,10 @@ export function BrandDrawer() {
               value={brandName}
               onChange={(e) => setBrandName(e.target.value)}
               placeholder={brandConfig.brandName}
-              className="w-full rounded px-3 py-2 text-sm font-medium outline-none"
+              className="w-full rounded-lg px-3 py-2 text-sm font-medium outline-none transition-colors focus:border-[var(--accent)]"
               style={{
                 backgroundColor: 'var(--bg-input)',
-                border: '1px solid var(--border-strong)',
+                border: '1px solid var(--border-subtle)',
                 color: 'var(--text-primary)',
               }}
             />
@@ -125,7 +128,7 @@ export function BrandDrawer() {
           {/* Curated Themes */}
           <div className="space-y-2">
             <span
-              className="block text-[11px] font-semibold uppercase tracking-wider"
+              className="block text-[11px] font-medium"
               style={{ color: 'var(--text-secondary)' }}
             >
               Institutional Theme Preset
@@ -139,12 +142,12 @@ export function BrandDrawer() {
                     type="button"
                     data-testid={`theme-preset-${preset.id}`}
                     onClick={() => setThemeId(preset.id, true)}
-                    className="flex flex-col gap-2 rounded-md p-2.5 text-left transition-all"
+                    className="flex flex-col gap-2 rounded-xl p-2.5 text-left transition-all"
                     style={{
-                      backgroundColor: 'var(--bg-elevated)',
+                      backgroundColor: 'var(--bg-chrome)',
                       border: selected
                         ? '1.5px solid var(--accent)'
-                        : '1px solid var(--border-subtle)',
+                        : '1px solid var(--border-hairline)',
                     }}
                   >
                     <div className="flex items-center justify-between">
@@ -158,7 +161,7 @@ export function BrandDrawer() {
                     </div>
                     <div className="flex h-2.5 w-full overflow-hidden rounded-sm">
                       <span className="flex-1" style={{ backgroundColor: preset.colors.bgCanvas }} />
-                      <span className="flex-1" style={{ backgroundColor: preset.colors.bgPanel }} />
+                      <span className="flex-1" style={{ backgroundColor: preset.colors.bgChrome }} />
                       <span className="flex-1" style={{ backgroundColor: preset.colors.long }} />
                       <span className="flex-1" style={{ backgroundColor: preset.colors.short }} />
                       <span className="flex-1" style={{ backgroundColor: preset.defaultAccent }} />
@@ -176,7 +179,7 @@ export function BrandDrawer() {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span
-                className="text-[11px] font-semibold uppercase tracking-wider"
+                className="text-[11px] font-medium"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 Brand Accent Color
@@ -204,10 +207,10 @@ export function BrandDrawer() {
                 />
               ))}
               <label
-                className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium"
+                className="flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium"
                 style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-subtle)',
+                  backgroundColor: 'var(--bg-chrome)',
+                  border: '1px solid var(--border-hairline)',
                   color: 'var(--text-secondary)',
                 }}
               >
@@ -227,7 +230,7 @@ export function BrandDrawer() {
             <div className="flex items-center justify-between">
               <label
                 htmlFor="builder-fee-slider"
-                className="text-[11px] font-semibold uppercase tracking-wider"
+                className="text-[11px] font-medium"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 Simulated Builder Fee (0–{MAX_BUILDER_FEE_BPS} bps)
@@ -259,7 +262,7 @@ export function BrandDrawer() {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span
-                className="text-[11px] font-semibold uppercase tracking-wider"
+                className="text-[11px] font-medium"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 Ready brand.config.ts
@@ -268,7 +271,7 @@ export function BrandDrawer() {
                 type="button"
                 data-testid="copy-brand-config-btn"
                 onClick={handleCopy}
-                className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition-opacity hover:opacity-90"
+                className="flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-opacity hover:opacity-90"
                 style={{
                   backgroundColor: 'var(--accent)',
                   color: 'var(--accent-contrast)',
@@ -280,10 +283,10 @@ export function BrandDrawer() {
             </div>
             <pre
               data-testid="brand-config-snippet"
-              className="font-mono-num max-h-48 overflow-auto rounded p-2.5 text-[11px] leading-relaxed"
+              className="font-mono-num max-h-48 overflow-auto rounded-lg p-2.5 text-[11px] leading-relaxed"
               style={{
                 backgroundColor: 'var(--bg-input)',
-                border: '1px solid var(--border-subtle)',
+                border: '1px solid var(--border-hairline)',
                 color: 'var(--text-secondary)',
               }}
             >
@@ -295,17 +298,15 @@ export function BrandDrawer() {
         {/* Footer */}
         <div
           className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
-          style={{ borderTop: '1px solid var(--border-subtle)' }}
+          style={{
+            backgroundColor: 'var(--bg-chrome)',
+            borderTop: '1px solid var(--border-hairline)',
+          }}
         >
           <button
             type="button"
             onClick={resetBrand}
-            className="flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
+            className="ph-ghost-btn flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             <span>Reset</span>

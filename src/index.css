@@ -2,25 +2,35 @@
 @import "dockview/dist/styles/dockview.css";
 
 :root {
-  --bg-canvas: #090b0f;
+  --bg-canvas: #06070a;
+  --bg-chrome: #12151d;
   --bg-panel: #0f1218;
-  --bg-elevated: #161b24;
-  --bg-hover: #1d2430;
-  --bg-input: #0b0e14;
-  --border-subtle: #1e2533;
-  --border-strong: #2e384b;
+  --bg-well: #0a0c11;
+  --bg-elevated: #171b25;
+  --bg-hover: #1d2230;
+  --bg-input: #0d1017;
+  --border-hairline: rgba(255, 255, 255, 0.065);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.17);
   --text-primary: #eef2f7;
-  --text-secondary: #9aa5b6;
-  --text-muted: #657084;
+  --text-secondary: #98a3b5;
+  --text-muted: #636e82;
   --accent: #f59e0b;
   --accent-contrast: #090b0f;
-  --long: #10b981;
-  --long-bg: rgba(16, 185, 129, 0.14);
-  --long-bar: rgba(16, 185, 129, 0.18);
-  --short: #ef4444;
-  --short-bg: rgba(239, 68, 68, 0.14);
-  --short-bar: rgba(239, 68, 68, 0.18);
+  --accent-soft: color-mix(in srgb, #f59e0b 13%, transparent);
+  --accent-border: color-mix(in srgb, #f59e0b 42%, transparent);
+  --long: #18a974;
+  --long-bg: rgba(24, 169, 116, 0.13);
+  --long-bar: rgba(24, 169, 116, 0.18);
+  --long-bar-cum: rgba(24, 169, 116, 0.14);
+  --long-bar-level: rgba(24, 169, 116, 0.36);
+  --short: #e0484d;
+  --short-bg: rgba(224, 72, 77, 0.13);
+  --short-bar: rgba(224, 72, 77, 0.18);
+  --short-bar-cum: rgba(224, 72, 77, 0.14);
+  --short-bar-level: rgba(224, 72, 77, 0.36);
   --warning: #f59e0b;
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.6), 0 4px 12px rgba(0, 0, 0, 0.4);
 
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -55,10 +65,10 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom thin scrollbars */
+/* Custom thin translucent scrollbars */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -66,92 +76,126 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
-  border-radius: 3px;
+  background: var(--border-subtle);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--text-muted);
+  background: var(--border-strong);
 }
 
-/* PerpHarbor Dockview Custom Theme */
+/* PerpHarbor v0.2 Dockview Card-on-Canvas Theme */
 .dockview-theme-perpharbor {
   --dv-paneview-active-outline-color: var(--accent);
-  --dv-tabs-and-actions-container-font-size: 11px;
-  --dv-tabs-and-actions-container-height: 30px;
-  --dv-drag-over-background-color: rgba(245, 158, 11, 0.14);
+  --dv-tabs-and-actions-container-font-size: 12px;
+  --dv-tabs-and-actions-container-height: 38px;
+  --dv-drag-over-background-color: var(--accent-soft);
   --dv-drag-over-border-color: var(--accent);
   --dv-edge-dock-indicator-color: var(--accent);
   --dv-edge-drop-strip-size: 6px;
   --dv-tabs-container-scrollbar-color: var(--border-strong);
   --dv-icon-hover-background-color: var(--bg-hover);
-  --dv-floating-box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --dv-floating-box-shadow: var(--shadow-float);
   --dv-floating-border: 1px solid var(--border-strong);
   --dv-overlay-z-index: 999;
-  --dv-tab-font-size: 11px;
-  --dv-border-radius: 4px;
+  --dv-tab-font-size: 12px;
+  --dv-border-radius: 12px;
   --dv-tab-margin: 0;
   --dv-sash-color: transparent;
   --dv-active-sash-color: var(--accent);
-  --dv-active-sash-transition-duration: 0.1s;
-  --dv-active-sash-transition-delay: 0.15s;
+  --dv-active-sash-transition-duration: 0.15s;
+  --dv-active-sash-transition-delay: 0.1s;
   --dv-spacing-padding: 0px;
-  --dv-tab-border-radius: 0px;
-  --dv-sash-border-radius: 0px;
-  --dv-dropdown-border-radius: 4px;
+  --dv-tab-border-radius: 8px;
+  --dv-sash-border-radius: 4px;
+  --dv-dropdown-border-radius: 10px;
   --dv-tab-close-icon-size: 12px;
   --dv-floating-group-border: 1px solid var(--border-strong);
   --dv-drag-over-border: 1px solid var(--accent);
-  --dv-floating-group-dragging-opacity: 0.6;
-  --dv-floating-titlebar-height: 24px;
-  --dv-floating-titlebar-background-color: var(--bg-elevated);
-  --dv-floating-titlebar-border-bottom: 1px solid var(--border-subtle);
+  --dv-floating-group-dragging-opacity: 0.65;
+  --dv-floating-titlebar-height: 26px;
+  --dv-floating-titlebar-background-color: var(--bg-chrome);
+  --dv-floating-titlebar-border-bottom: 1px solid var(--border-hairline);
 
-  --dv-group-view-background-color: var(--bg-panel);
-  --dv-tabs-and-actions-container-background-color: var(--bg-elevated);
-  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-panel);
-  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-elevated);
-  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-panel);
-  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-elevated);
-  --dv-tab-divider-color: var(--border-subtle);
+  --dv-group-view-background-color: var(--bg-chrome);
+  --dv-tabs-and-actions-container-background-color: transparent;
+  --dv-activegroup-visiblepanel-tab-background-color: transparent;
+  --dv-activegroup-hiddenpanel-tab-background-color: transparent;
+  --dv-inactivegroup-visiblepanel-tab-background-color: transparent;
+  --dv-inactivegroup-hiddenpanel-tab-background-color: transparent;
+  --dv-tab-divider-color: transparent;
   --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
   --dv-activegroup-hiddenpanel-tab-color: var(--text-secondary);
   --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
   --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
-  --dv-separator-border: var(--border-subtle);
-  --dv-paneview-header-border-color: var(--border-subtle);
+  --dv-separator-border: transparent;
+  --dv-paneview-header-border-color: var(--border-hairline);
   --dv-background-color: var(--bg-canvas);
 }
 
+.dockview-theme-perpharbor .dv-grid-view,
+.dockview-theme-perpharbor .dv-view-container,
+.dockview-theme-perpharbor .dv-branch-node {
+  background: transparent;
+}
+
 .dockview-theme-perpharbor .dv-groupview {
+  background-color: var(--bg-chrome);
   border: 1px solid var(--border-subtle);
-  border-radius: 4px;
+  border-radius: 12px;
   overflow: hidden;
+  transition: border-color 150ms ease;
+}
+
+.dockview-theme-perpharbor .dv-groupview.dv-active-group {
+  border-color: var(--border-strong);
 }
 
 .dockview-theme-perpharbor .dv-tabs-and-actions-container {
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 0 8px;
+  border-bottom: none;
+  box-shadow: inset 0 -1px 0 var(--border-hairline);
+  align-items: center;
+}
+
+.dockview-theme-perpharbor .dv-tabs-container {
+  align-items: center;
+  gap: 4px;
 }
 
 .dockview-theme-perpharbor .dv-tab {
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  padding: 0 10px;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  height: auto !important;
+  min-width: 0 !important;
 }
 
-.dockview-theme-perpharbor .dv-tab.dv-active-tab {
-  box-shadow: inset 0 -2px 0 0 var(--accent);
+.dockview-theme-perpharbor .dv-tab::before,
+.dockview-theme-perpharbor .dv-tab::after {
+  display: none !important;
 }
 
-/* Range input styling */
+.dockview-theme-perpharbor .dv-content-container {
+  background-color: var(--bg-well);
+  padding: 0;
+}
+
+/* Compact dockview header when a panel group is resized vertically small */
+.dockview-theme-perpharbor .ph-compact {
+  --dv-tabs-and-actions-container-height: 30px;
+}
+
+/* Refined interactive sliders */
 input[type='range'].ph-slider {
   -webkit-appearance: none;
   appearance: none;
   height: 4px;
   border-radius: 999px;
-  background: var(--border-strong);
+  background: var(--border-subtle);
   outline: none;
+  cursor: pointer;
 }
 
 input[type='range'].ph-slider::-webkit-slider-thumb {
@@ -161,8 +205,14 @@ input[type='range'].ph-slider::-webkit-slider-thumb {
   height: 14px;
   border-radius: 999px;
   background: var(--accent);
-  border: 2px solid var(--bg-panel);
+  border: 2px solid var(--bg-chrome);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+input[type='range'].ph-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
 }
 
 input[type='range'].ph-slider::-moz-range-thumb {
@@ -170,6 +220,32 @@ input[type='range'].ph-slider::-moz-range-thumb {
   height: 14px;
   border-radius: 999px;
   background: var(--accent);
-  border: 2px solid var(--bg-panel);
+  border: 2px solid var(--bg-chrome);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   cursor: pointer;
+}
+
+/* Ghost utility hover helper */
+.ph-ghost-btn {
+  color: var(--text-secondary);
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.ph-ghost-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+/* Accent-tinted outlined Try Your Brand pill */
+.ph-brand-pill {
+  background-color: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.ph-brand-pill:hover {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
 }

@@ -37,7 +37,6 @@ export function CoinSelector() {
     const pinnedSet = new Set<string>(brandConfig.defaultMarkets);
     const list = Object.values(markets);
 
-    // Only show placeholder defaults while the feed's universe has not arrived yet (P1-02)
     if (list.length === 0) {
       for (const coin of brandConfig.defaultMarkets) {
         list.push({
@@ -80,20 +79,20 @@ export function CoinSelector() {
         type="button"
         onClick={() => setOpen((v) => !v)}
         data-testid="coin-selector-trigger"
-        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2 py-1 text-left transition-colors sm:gap-2 sm:px-2.5"
+        className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-left transition-colors sm:gap-2"
         style={{
           backgroundColor: open ? 'var(--bg-hover)' : 'var(--bg-elevated)',
-          border: '1px solid var(--border-subtle)',
+          border: open ? '1px solid var(--accent-border)' : '1px solid var(--border-subtle)',
         }}
       >
-        <span className="text-xs font-bold tracking-wide" style={{ color: 'var(--text-primary)' }}>
+        <span className="text-[13px] font-semibold tracking-tight" style={{ color: 'var(--text-primary)' }}>
           {activeCoin}-PERP
         </span>
         {activeMarket && activeMarket.maxLeverage > 0 && (
           <span
-            className="hidden rounded px-1 py-0.5 text-[10px] font-semibold sm:inline-block"
+            className="hidden rounded px-1.5 py-0.5 font-mono-num text-[10px] font-medium sm:inline-block"
             style={{
-              backgroundColor: 'var(--bg-hover)',
+              backgroundColor: 'var(--accent-soft)',
               color: 'var(--accent)',
             }}
           >
@@ -105,15 +104,16 @@ export function CoinSelector() {
 
       {open && (
         <div
-          className="absolute left-0 top-full z-50 mt-1.5 w-[310px] max-w-[calc(100vw-24px)] rounded-md shadow-2xl"
+          className="absolute left-0 top-full z-50 mt-2 w-[320px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl"
           style={{
-            backgroundColor: 'var(--bg-panel)',
+            backgroundColor: 'var(--bg-chrome)',
             border: '1px solid var(--border-strong)',
+            boxShadow: 'var(--shadow-float)',
           }}
         >
-          <div className="p-2" style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+          <div className="p-2.5" style={{ borderBottom: '1px solid var(--border-hairline)' }}>
             <div
-              className="flex items-center gap-2 rounded px-2 py-1.5"
+              className="flex items-center gap-2 rounded-lg px-2.5 py-1.5"
               style={{
                 backgroundColor: 'var(--bg-input)',
                 border: '1px solid var(--border-subtle)',
@@ -133,16 +133,16 @@ export function CoinSelector() {
           </div>
 
           <div
-            className="grid grid-cols-[1.1fr_1fr_0.8fr_0.8fr] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider"
-            style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-subtle)' }}
+            className="grid grid-cols-[1.1fr_1fr_0.8fr_0.8fr] px-3 py-1.5 text-[11px] font-medium"
+            style={{ color: 'var(--text-muted)', borderBottom: '1px solid var(--border-hairline)' }}
           >
             <span>Market</span>
             <span className="text-right">Mark</span>
-            <span className="text-right">24h %</span>
-            <span className="text-right">Vol</span>
+            <span className="text-right">24h</span>
+            <span className="text-right">Volume</span>
           </div>
 
-          <div className="max-h-72 overflow-y-auto py-1">
+          <div className="max-h-72 overflow-y-auto py-1" style={{ backgroundColor: 'var(--bg-well)' }}>
             {sortedMarkets.slice(0, 60).map((m) => {
               const isSelected = m.coin === activeCoin;
               const isUp = m.change24hPct >= 0;
@@ -156,14 +156,14 @@ export function CoinSelector() {
                     setOpen(false);
                     setQuery('');
                   }}
-                  className="grid w-full grid-cols-[1.1fr_1fr_0.8fr_0.8fr] items-center px-3 py-1.5 text-xs transition-colors hover:opacity-95"
+                  className="grid w-full grid-cols-[1.1fr_1fr_0.8fr_0.8fr] items-center px-3 py-2 text-xs transition-colors hover:bg-[var(--bg-hover)]"
                   style={{
-                    backgroundColor: isSelected ? 'var(--bg-hover)' : 'transparent',
+                    backgroundColor: isSelected ? 'var(--accent-soft)' : 'transparent',
                   }}
                 >
-                  <span className="flex items-center gap-1.5 text-left font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  <span className="flex items-center gap-1.5 text-left font-medium" style={{ color: 'var(--text-primary)' }}>
                     <span>{m.coin}</span>
-                    <span className="text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                    <span className="font-mono-num text-[10px]" style={{ color: 'var(--text-muted)' }}>
                       {m.maxLeverage}x
                     </span>
                   </span>

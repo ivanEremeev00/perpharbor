@@ -56,16 +56,16 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
     <div
       className="shrink-0"
       style={{
-        backgroundColor: 'var(--bg-panel)',
-        borderBottom: '1px solid var(--border-subtle)',
+        backgroundColor: 'var(--bg-chrome)',
+        borderBottom: '1px solid var(--border-hairline)',
       }}
     >
-      <header className="flex h-12 items-center justify-between gap-2 px-2 sm:px-3">
+      <header className="flex h-12 items-center justify-between gap-2 px-2.5 sm:h-[52px] sm:px-3.5">
         {/* Left: Brand + Market selector + Live Ticker Stats */}
-        <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+          <div className="flex shrink-0 items-center gap-2">
             <div
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded font-mono-num text-[11px] font-bold tracking-tight"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono-num text-[11px] font-semibold tracking-tight"
               style={{
                 backgroundColor: 'var(--accent)',
                 color: 'var(--accent-contrast)',
@@ -75,84 +75,90 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
             </div>
             <span
               data-testid="brand-name-display"
-              className="max-w-[92px] truncate text-xs font-bold tracking-tight sm:max-w-[180px] sm:text-sm"
+              className="hidden max-w-[120px] truncate text-[13px] font-semibold tracking-tight min-[430px]:inline sm:inline sm:max-w-[165px] sm:text-sm"
               style={{ color: 'var(--text-primary)' }}
             >
               {displayBrand}
             </span>
           </div>
 
-          <div className="h-5 w-px shrink-0" style={{ backgroundColor: 'var(--border-subtle)' }} />
+          <div className="h-4 w-px shrink-0" style={{ backgroundColor: 'var(--border-hairline)' }} />
 
           <CoinSelector />
 
-          {/* Authoritative mark price (desktop/tablet inline) */}
-          <div className="hidden items-baseline gap-1.5 sm:flex">
+          {/* Authoritative mark price + tinted 24h% pill (desktop/tablet inline) */}
+          <div className="hidden items-center gap-2 sm:flex">
             <span
               data-testid="header-mark-price"
-              className="font-mono-num text-sm font-semibold"
+              className="font-mono-num text-[15px] font-semibold tracking-tight"
               style={{ color: 'var(--text-primary)' }}
             >
               {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals)}` : '—'}
             </span>
             <span
-              className="font-mono-num text-[11px] font-medium"
-              style={{ color: isPositiveChange ? 'var(--long)' : 'var(--short)' }}
+              className="font-mono-num rounded-md px-1.5 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor: isPositiveChange ? 'var(--long-bg)' : 'var(--short-bg)',
+                color: isPositiveChange ? 'var(--long)' : 'var(--short)',
+              }}
             >
               {formatPct(change24h)}
             </span>
           </div>
 
-          {/* Institutional ticker strip (wide screens) */}
-          <div className="hidden items-center gap-4 pl-2 lg:flex">
+          {/* Institutional micro-stats strip (wide screens) */}
+          <div className="hidden items-center gap-3.5 pl-1 lg:flex">
+            <div className="h-4 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
             <div className="flex flex-col leading-tight">
               <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                 1h Funding
               </span>
               <span
-                className="font-mono-num text-[11px] font-medium"
+                className="font-mono-num text-[12px]"
                 style={{ color: funding >= 0 ? 'var(--long)' : 'var(--short)' }}
               >
                 {formatFundingRate(funding)}
               </span>
             </div>
+            <div className="h-4 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
             <div className="flex flex-col leading-tight">
               <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                 24h Volume
               </span>
-              <span className="font-mono-num text-[11px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <span className="font-mono-num text-[12px]" style={{ color: 'var(--text-primary)' }}>
                 {vol24h > 0 ? formatCompactUsd(vol24h) : '—'}
               </span>
             </div>
+            <div className="hidden h-4 w-px xl:block" style={{ backgroundColor: 'var(--border-hairline)' }} />
             <div className="hidden flex-col leading-tight xl:flex">
               <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                 Open Interest
               </span>
-              <span className="font-mono-num text-[11px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              <span className="font-mono-num text-[12px]" style={{ color: 'var(--text-primary)' }}>
                 {oi > 0 ? formatCompactUsd(oi) : '—'}
               </span>
             </div>
           </div>
         </div>
 
-        {/* Right: Feed toggle, Try Your Brand, Reset Layout, White-Label CTA */}
+        {/* Right: Feed toggle, Try Your Brand, quiet ghost Reset & White-Label */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          {/* Feed Mode Toggle — reflects EFFECTIVE active source clearly (P1-01) */}
+          {/* Feed Mode Toggle */}
           <div
             data-testid="feed-source-control"
-            className="flex items-center rounded p-0.5 text-[11px] font-medium"
+            className="flex items-center rounded-lg p-0.5 text-[11px] font-medium"
             style={{
-              backgroundColor: 'var(--bg-elevated)',
-              border: '1px solid var(--border-subtle)',
+              backgroundColor: 'var(--bg-well)',
+              border: '1px solid var(--border-hairline)',
             }}
           >
             <button
               type="button"
               data-testid="feed-toggle-live"
               onClick={() => setFeedMode('live')}
-              className="flex items-center gap-1 rounded px-1.5 py-1 transition-colors sm:gap-1.5 sm:px-2"
+              className="flex items-center gap-1 rounded-md px-1.5 py-1 transition-colors sm:gap-1.5 sm:px-2"
               style={{
-                backgroundColor: effectiveFeed === 'live' ? 'var(--bg-hover)' : 'transparent',
+                backgroundColor: effectiveFeed === 'live' ? 'var(--bg-elevated)' : 'transparent',
                 color: effectiveFeed === 'live' ? 'var(--text-primary)' : 'var(--text-muted)',
               }}
             >
@@ -169,9 +175,9 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
               type="button"
               data-testid="feed-toggle-demo"
               onClick={() => setFeedMode('demo')}
-              className="rounded px-1.5 py-1 transition-colors sm:px-2"
+              className="rounded-md px-1.5 py-1 transition-colors sm:px-2"
               style={{
-                backgroundColor: effectiveFeed === 'demo' ? 'var(--bg-hover)' : 'transparent',
+                backgroundColor: effectiveFeed === 'demo' ? 'var(--bg-elevated)' : 'transparent',
                 color: effectiveFeed === 'demo' ? 'var(--text-primary)' : 'var(--text-muted)',
               }}
             >
@@ -179,53 +185,40 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
             </button>
           </div>
 
-          {/* Killer Feature: Try Your Brand */}
+          {/* Sleek Accent-Tinted Outlined Try Your Brand Pill */}
           <button
             type="button"
             data-testid="try-your-brand-btn"
             onClick={() => setDrawerOpen(true)}
-            className="flex items-center gap-1.5 rounded px-2 py-1.5 text-xs font-semibold transition-opacity hover:opacity-90 sm:px-2.5"
-            style={{
-              backgroundColor: 'var(--accent)',
-              color: 'var(--accent-contrast)',
-            }}
+            className="ph-brand-pill flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium sm:px-2.5"
           >
             <Palette className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Try Your Brand</span>
             <span className="sm:hidden">Brand</span>
           </button>
 
-          {/* Reset Layout (Desktop) */}
+          {/* Quiet Ghost Reset Layout (Desktop) */}
           {isDesktop && onResetLayout && (
             <button
               type="button"
               onClick={onResetLayout}
               title="Reset workspace layout"
-              className="hidden items-center gap-1 rounded px-2 py-1.5 text-[11px] font-medium transition-colors md:flex"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-subtle)',
-                color: 'var(--text-secondary)',
-              }}
+              className="ph-ghost-btn hidden h-8 items-center gap-1.5 rounded-lg px-2 text-xs font-medium md:flex"
             >
-              <RotateCcw className="h-3 w-3" />
-              <span className="hidden xl:inline">Reset Layout</span>
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Reset</span>
             </button>
           )}
 
-          {/* Subtle White-Label CTA */}
+          {/* Quiet Ghost White-Label CTA */}
           <a
             href={brandConfig.ctaUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="hidden items-center gap-1 rounded px-2 py-1.5 text-[11px] font-medium transition-colors lg:flex"
-            style={{
-              border: '1px solid var(--border-subtle)',
-              color: 'var(--text-secondary)',
-            }}
+            className="ph-ghost-btn hidden h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium lg:flex"
           >
             <span>{brandConfig.ctaLabel}</span>
-            <ArrowUpRight className="h-3 w-3" style={{ color: 'var(--accent)' }} />
+            <ArrowUpRight className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
           </a>
         </div>
       </header>
@@ -234,7 +227,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
       {showOutageBanner && (
         <div
           data-testid="feed-outage-banner"
-          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[11px]"
+          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 text-[11px]"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderTop: '1px solid var(--warning)',
@@ -255,9 +248,9 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
           <button
             type="button"
             onClick={() => setFeedMode('live')}
-            className="rounded px-2 py-0.5 text-[10px] font-semibold"
+            className="rounded-md px-2 py-0.5 text-[11px] font-medium"
             style={{
-              backgroundColor: 'var(--bg-panel)',
+              backgroundColor: 'var(--bg-well)',
               border: '1px solid var(--border-strong)',
               color: 'var(--text-primary)',
             }}
@@ -271,10 +264,10 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
       {storageRecovered && (
         <div
           data-testid="storage-recovered-banner"
-          className="flex items-center justify-between gap-2 px-3 py-1 text-[11px]"
+          className="flex items-center justify-between gap-2 px-3.5 py-1 text-[11px]"
           style={{
             backgroundColor: 'var(--bg-elevated)',
-            borderTop: '1px solid var(--border-strong)',
+            borderTop: '1px solid var(--border-hairline)',
             color: 'var(--text-secondary)',
           }}
         >
@@ -282,7 +275,7 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
           <button
             type="button"
             onClick={dismissStorageRecovered}
-            className="text-[10px] font-semibold hover:underline"
+            className="text-[11px] font-medium hover:underline"
             style={{ color: 'var(--accent)' }}
           >
             Dismiss
@@ -290,25 +283,28 @@ export function Header({ onResetLayout, isDesktop }: HeaderProps) {
         </div>
       )}
 
-      {/* Mobile compact live ticker bar */}
+      {/* Compact mobile live ticker bar */}
       <div
-        className="flex items-center justify-between px-2.5 py-1.5 text-[11px] sm:hidden"
+        className="flex items-center justify-between px-2.5 py-1 text-[11px] sm:hidden"
         style={{
-          backgroundColor: 'var(--bg-elevated)',
-          borderTop: '1px solid var(--border-subtle)',
+          backgroundColor: 'var(--bg-well)',
+          borderTop: '1px solid var(--border-hairline)',
         }}
       >
-        <div className="flex items-baseline gap-2">
+        <div className="flex items-center gap-2">
           <span
             data-testid="mobile-mark-price"
-            className="font-mono-num text-xs font-bold"
+            className="font-mono-num text-xs font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
             {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals)}` : '—'}
           </span>
           <span
-            className="font-mono-num font-semibold"
-            style={{ color: isPositiveChange ? 'var(--long)' : 'var(--short)' }}
+            className="font-mono-num rounded px-1 py-0.5 text-[10px] font-medium"
+            style={{
+              backgroundColor: isPositiveChange ? 'var(--long-bg)' : 'var(--short-bg)',
+              color: isPositiveChange ? 'var(--long)' : 'var(--short)',
+            }}
           >
             {formatPct(change24h)}
           </span>

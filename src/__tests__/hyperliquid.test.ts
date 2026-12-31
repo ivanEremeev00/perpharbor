@@ -11,6 +11,7 @@ import {
   type TopQuote,
 } from '../adapters';
 import {
+  isExchangeTimestampFresh,
   MAX_CANDLE_BUFFER,
   mergeCandleSnapshotWithLive,
   mergeMonotonicTopQuote,
@@ -798,6 +799,12 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
       });
       expect(usePaperStore.getState().accounts.live.positions.BTC?.pendingTpTriggered).toBe(true);
 
+      // Delayed BBO with exchange timestamp 74.001 seconds old MUST be rejected as stale (P1-08)
+      const delayedTs = nowMs - 74_001;
+      expect(isExchangeTimestampFresh(delayedTs, nowMs, QUOTE_FRESHNESS_MS)).toBe(false);
+      usePaperStore.getState().processQuoteTick('live', 'BTC', 99.5, 100.5, 20, 20, 0, undefined, delayedTs);
+      expect(usePaperStore.getState().accounts.live.positions.BTC?.pendingTpTriggered).toBe(true);
+
       // Fresh BTC quote arrives at 108 -> pending TP fills at 108 with taker fee!
       usePaperStore.getState().processQuoteTick('live', 'BTC', 108, 109, 20, 20, 0, undefined, nowMs);
       expect(usePaperStore.getState().accounts.live.positions.BTC).toBeUndefined();
@@ -805,6 +812,64 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('publishes empty executable quote when BBO withdraws BOTH sides ([null, null]) so both buy and sell disable (P1-05)', () => {
+    const parsed = parseHlWsMessage({
+      channel: 'bbo',
+      data: { coin: 'BTC', time: 2000, bbo: [null, null] },
+    });
+    expect(parsed.kind).toBe('bbo');
+    if (parsed.kind === 'bbo') {
+      expect(parsed.quote.bestBid).toBe(0);
+      expect(parsed.quote.bestAsk).toBe(0);
+      expect(parsed.quote.timestamp).toBe(2000);
+    }
+
+    const sockets: MockWebSocket[] = [];
+    const emittedQuotes: TopQuote[] = [];
+    const adapter = new HyperliquidPublicAdapter({
+      fetchImpl: vi.fn().mockResolvedValue({ ok: true, json: async () => [] }) as unknown as typeof fetch,
+      webSocketFactory: () => {
+        const s = new MockWebSocket();
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      },
+    });
+
+    adapter.connect('BTC', '15m', {
+      onStatus: () => {},
+      onMarkets: () => {},
+      onMarkPrices: () => {},
+      onMids: () => {},
+      onTopQuote: (q) => emittedQuotes.push(q),
+      onOrderBook: () => {},
+      onTrades: () => {},
+      onCandlesSnapshot: () => {},
+      onCandleUpdate: () => {},
+    });
+    sockets[0]!.triggerOpen();
+
+    // L2 quotes 99/100 at t=1000, then BBO withdraws BOTH sides [null, null] at t=2000
+    sockets[0]!.triggerMessage({
+      channel: 'l2Book',
+      data: {
+        coin: 'BTC',
+        time: 1000,
+        levels: [[{ px: '99', sz: '10', n: 1 }], [{ px: '100', sz: '10', n: 1 }]],
+      },
+    });
+    sockets[0]!.triggerMessage({
+      channel: 'bbo',
+      data: { coin: 'BTC', time: 2000, bbo: [null, null] },
+    });
+    adapter.disconnect();
+
+    expect(emittedQuotes).toHaveLength(2);
+    expect(emittedQuotes[1]!.bestBid).toBe(0);
+    expect(emittedQuotes[1]!.bestAsk).toBe(0);
+    expect(emittedQuotes[1]!.bidReceivedAt).toBe(0);
+    expect(emittedQuotes[1]!.askReceivedAt).toBe(0);
   });
 
   it('passes fresh fetchStartedAt boundary on reconnect candle backfill so older WS close 103 updates to REST 106 (P2-07)', async () => {

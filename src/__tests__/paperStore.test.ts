@@ -619,7 +619,8 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(4);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
 
-    // Equivalent L2 frame at the EXACT SAME t=1000 showing the same 4 coins @ 100 -> MUST fill 0 additional coins!
+    // Reload from localStorage between BBO(t=1000) and equivalent L2(t=1000) -> MUST remember 4 consumed! (P1-14)
+    usePaperStore.getState().reloadFromStorage();
     usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1000);
     expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(4);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);

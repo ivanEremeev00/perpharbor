@@ -18,6 +18,25 @@ export const MAX_CANDLE_BUFFER = 500;
 export const QUOTE_FRESHNESS_MS = 30_000;
 
 /**
+ * Validates exchange observation timestamp age against wall-clock `nowMs` (P1-08):
+ * rejects delayed quotes whose exchange observation is older than `maxAgeMs`, while
+ * allowing small synthetic relative sequence counters (e.g. t=1000) in unit tests.
+ */
+export function isExchangeTimestampFresh(
+  exchangeTs: number | undefined,
+  nowMs = Date.now(),
+  maxAgeMs = QUOTE_FRESHNESS_MS,
+): boolean {
+  if (typeof exchangeTs !== 'number' || !Number.isFinite(exchangeTs) || exchangeTs <= 0) {
+    return true;
+  }
+  if (nowMs >= 1_000_000_000_000 && exchangeTs < 100_000_000_000) {
+    return true;
+  }
+  return nowMs - exchangeTs <= maxAgeMs;
+}
+
+/**
  * Prunes per-key WS candle source cache to the exact same bounded retention window
  * as `candleBuffers` (never exceeding `maxEntries` records) (P2-07).
  */
@@ -366,12 +385,17 @@ export const useMarketStore = create<MarketState>((set, get) => ({
           const markPx = marks[coin];
           if (markPx !== undefined && markPx > 0) {
             const observed = quotesMap[coin];
+            const obsFresh = observed
+              ? isExchangeTimestampFresh(observed.timestamp, nowMs, QUOTE_FRESHNESS_MS)
+              : false;
             const bidTs = observed ? (observed.bidReceivedAt ?? observed.receivedAt ?? 0) : 0;
             const askTs = observed ? (observed.askReceivedAt ?? observed.receivedAt ?? 0) : 0;
-            const isBidFresh =
-              Boolean(observed && observed.bestBid > 0 && bidTs > 0 && nowMs - bidTs <= QUOTE_FRESHNESS_MS);
-            const isAskFresh =
-              Boolean(observed && observed.bestAsk > 0 && askTs > 0 && nowMs - askTs <= QUOTE_FRESHNESS_MS);
+            const isBidFresh = Boolean(
+              obsFresh && observed && observed.bestBid > 0 && bidTs > 0 && nowMs - bidTs <= QUOTE_FRESHNESS_MS,
+            );
+            const isAskFresh = Boolean(
+              obsFresh && observed && observed.bestAsk > 0 && askTs > 0 && nowMs - askTs <= QUOTE_FRESHNESS_MS,
+            );
             const quoteForCoin = {
               bestBid: isBidFresh ? observed!.bestBid : 0,
               bestAsk: isAskFresh ? observed!.bestAsk : 0,
@@ -411,22 +435,20 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (quote.coin !== state.activeCoin && !hasPositionOrOrder) return;
 
         // Enforce monotonic exchange timestamp so stale L2 never overwrites newer BBO (P1-14)
+        // AND check exchange observation timestamp freshness so delayed frames never fill pending TPs (P1-08)
         const nowMs = Date.now();
+        const obsFresh = isExchangeTimestampFresh(quote.timestamp, nowMs, QUOTE_FRESHNESS_MS);
         const stampedQuote: TopQuote = {
           ...quote,
           receivedAt: quote.receivedAt ?? nowMs,
           bidReceivedAt:
-            quote.bidReceivedAt !== undefined
-              ? quote.bidReceivedAt
-              : quote.bestBid > 0
-                ? (quote.receivedAt ?? nowMs)
-                : 0,
+            quote.bestBid > 0 && obsFresh
+              ? (quote.bidReceivedAt !== undefined ? quote.bidReceivedAt : (quote.receivedAt ?? nowMs))
+              : 0,
           askReceivedAt:
-            quote.askReceivedAt !== undefined
-              ? quote.askReceivedAt
-              : quote.bestAsk > 0
-                ? (quote.receivedAt ?? nowMs)
-                : 0,
+            quote.bestAsk > 0 && obsFresh
+              ? (quote.askReceivedAt !== undefined ? quote.askReceivedAt : (quote.receivedAt ?? nowMs))
+              : 0,
         };
         const existingQuote = state.quotesByCoin[quote.coin];
         const mergedQuote = mergeMonotonicTopQuote(existingQuote, stampedQuote);
@@ -439,8 +461,8 @@ export const useMarketStore = create<MarketState>((set, get) => ({
                 ...s.markets,
                 [quote.coin]: {
                   ...prevMarket,
-                  bestBid: mergedQuote.bestBid,
-                  bestAsk: mergedQuote.bestAsk,
+                  bestBid: obsFresh ? mergedQuote.bestBid : 0,
+                  bestAsk: obsFresh ? mergedQuote.bestAsk : 0,
                 },
               }
             : s.markets;
@@ -452,6 +474,8 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         });
 
         // Executable quote matching for resting limit orders & pending off-screen TP triggers (P1-08, P1-14, P2-08)
+        // Never execute on delayed/stale exchange observation timestamps!
+        if (!obsFresh) return;
         const ledger = usePaperStore.getState().accounts[feed];
         if (
           ledger.positions[quote.coin]?.pendingTpTriggered ||

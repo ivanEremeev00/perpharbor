@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { History, Layers, ListOrdered } from 'lucide-react';
 import {
   calcRoePct,
   calcUnrealizedPnl,
@@ -9,7 +10,7 @@ import {
 } from '../engine/perpMath';
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
-import { QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
+import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
 
 type DockTab = 'positions' | 'orders' | 'history';
 
@@ -20,8 +21,10 @@ function formatTimestamp(ts: number): string {
 
 export function BottomDockPanel() {
   const [tab, setTab] = useState<DockTab>('positions');
+  const [currentMarketOnly, setCurrentMarketOnly] = useState<boolean>(false);
   const [actionFeedback, setActionFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const activeCoin = useMarketStore((s) => s.activeCoin);
   const markets = useMarketStore((s) => s.markets);
   const topQuote = useMarketStore((s) => s.topQuote);
   const quotesByCoin = useMarketStore((s) => s.quotesByCoin);
@@ -38,22 +41,35 @@ export function BottomDockPanel() {
   const reversePosition = usePaperStore((s) => s.reversePosition);
   const cancelOrder = usePaperStore((s) => s.cancelOrder);
 
-  const positions = useMemo(() => Object.values(positionsMap), [positionsMap]);
+  const allPositions = useMemo(() => Object.values(positionsMap), [positionsMap]);
+
+  const visiblePositions = useMemo(
+    () => (currentMarketOnly ? allPositions.filter((p) => p.coin === activeCoin) : allPositions),
+    [allPositions, currentMarketOnly, activeCoin],
+  );
+  const visibleOrders = useMemo(
+    () => (currentMarketOnly ? openOrders.filter((o) => o.coin === activeCoin) : openOrders),
+    [openOrders, currentMarketOnly, activeCoin],
+  );
+  const visibleHistory = useMemo(
+    () => (currentMarketOnly ? tradeHistory.filter((h) => h.coin === activeCoin) : tradeHistory),
+    [tradeHistory, currentMarketOnly, activeCoin],
+  );
 
   const totalUnrealizedPnl = useMemo(() => {
     let sum = 0;
-    for (const pos of positions) {
+    for (const pos of allPositions) {
       const mark = markets[pos.coin]?.markPrice ?? pos.entryPrice;
       sum += calcUnrealizedPnl(pos.side, pos.sizeCoins, pos.entryPrice, mark);
     }
     return sum;
-  }, [positions, markets]);
+  }, [allPositions, markets]);
 
   const totalEquity = useMemo(() => {
-    const posMargin = positions.reduce((acc, p) => acc + p.margin, 0);
+    const posMargin = allPositions.reduce((acc, p) => acc + p.margin, 0);
     const ordMargin = openOrders.reduce((acc, o) => acc + o.reservedMargin + o.reservedFee, 0);
     return cashBalance + posMargin + ordMargin + totalUnrealizedPnl;
-  }, [cashBalance, positions, openOrders, totalUnrealizedPnl]);
+  }, [cashBalance, allPositions, openOrders, totalUnrealizedPnl]);
 
   const isPaused = activeFeed === 'live' && liveExecutionPaused;
 
@@ -62,10 +78,11 @@ export function BottomDockPanel() {
     const q = topQuote && topQuote.coin === coin ? topQuote : quotesByCoin[coin];
     if (q) {
       const nowMs = Date.now();
+      const exchFresh = isExchangeTimestampFresh(q.timestamp, nowMs);
       const bidTs = q.bidReceivedAt ?? q.receivedAt ?? 0;
       const askTs = q.askReceivedAt ?? q.receivedAt ?? 0;
-      const bidFresh = q.bestBid > 0 && (bidTs === 0 || nowMs - bidTs <= QUOTE_FRESHNESS_MS);
-      const askFresh = q.bestAsk > 0 && (askTs === 0 || nowMs - askTs <= QUOTE_FRESHNESS_MS);
+      const bidFresh = exchFresh && q.bestBid > 0 && (bidTs === 0 || nowMs - bidTs <= QUOTE_FRESHNESS_MS);
+      const askFresh = exchFresh && q.bestAsk > 0 && (askTs === 0 || nowMs - askTs <= QUOTE_FRESHNESS_MS);
       return {
         bid: bidFresh ? q.bestBid : 0,
         ask: askFresh ? q.bestAsk : 0,
@@ -78,68 +95,84 @@ export function BottomDockPanel() {
     <div
       data-testid="bottom-dock-panel"
       className="flex h-full w-full flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--bg-panel)' }}
+      style={{ backgroundColor: 'var(--bg-well)' }}
     >
-      {/* Tabs + Account Readout */}
+      {/* Compact Chrome Sub-Header */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
-        style={{ borderBottom: '1px solid var(--border-subtle)' }}
+        className="flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1"
+        style={{
+          backgroundColor: 'var(--bg-chrome)',
+          borderBottom: '1px solid var(--border-hairline)',
+        }}
       >
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            data-testid="dock-tab-positions"
-            onClick={() => setTab('positions')}
-            className="rounded px-2.5 py-1 text-[11px] font-semibold transition-colors"
-            style={{
-              backgroundColor: tab === 'positions' ? 'var(--bg-hover)' : 'transparent',
-              color: tab === 'positions' ? 'var(--text-primary)' : 'var(--text-muted)',
-            }}
-          >
-            Positions ({positions.length})
-          </button>
-          <button
-            type="button"
-            data-testid="dock-tab-orders"
-            onClick={() => setTab('orders')}
-            className="rounded px-2.5 py-1 text-[11px] font-semibold transition-colors"
-            style={{
-              backgroundColor: tab === 'orders' ? 'var(--bg-hover)' : 'transparent',
-              color: tab === 'orders' ? 'var(--text-primary)' : 'var(--text-muted)',
-            }}
-          >
-            Open Orders ({openOrders.length})
-          </button>
-          <button
-            type="button"
-            data-testid="dock-tab-history"
-            onClick={() => setTab('history')}
-            className="rounded px-2.5 py-1 text-[11px] font-semibold transition-colors"
-            style={{
-              backgroundColor: tab === 'history' ? 'var(--bg-hover)' : 'transparent',
-              color: tab === 'history' ? 'var(--text-primary)' : 'var(--text-muted)',
-            }}
-          >
-            Trade History ({tradeHistory.length})
-          </button>
+          {[
+            { id: 'positions' as const, label: 'Positions', count: allPositions.length },
+            { id: 'orders' as const, label: 'Open Orders', count: openOrders.length },
+            { id: 'history' as const, label: 'Trade History', count: tradeHistory.length },
+          ].map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`dock-tab-${item.id}`}
+                onClick={() => setTab(item.id)}
+                className="flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors"
+                style={{
+                  backgroundColor: active ? 'var(--bg-hover)' : 'transparent',
+                  color: active ? 'var(--text-primary)' : 'var(--text-muted)',
+                }}
+              >
+                <span>{item.label}</span>
+                <span
+                  className="font-mono-num rounded-full px-1.5 py-[1px] text-[10px]"
+                  style={{
+                    backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-well)',
+                    color: active ? 'var(--accent)' : 'var(--text-muted)',
+                  }}
+                >
+                  {item.count}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="hidden items-center gap-3 font-mono-num text-[11px] sm:flex">
+          {/* Current Market filter toggle */}
+          <label
+            data-testid="dock-filter-current-market"
+            className="flex cursor-pointer items-center gap-1.5 font-sans text-[11px] select-none"
+            style={{ color: currentMarketOnly ? 'var(--text-primary)' : 'var(--text-muted)' }}
+          >
+            <input
+              type="checkbox"
+              checked={currentMarketOnly}
+              onChange={(e) => setCurrentMarketOnly(e.target.checked)}
+              className="h-3 w-3 accent-[var(--accent)]"
+            />
+            <span>{activeCoin} only</span>
+          </label>
+
+          <span className="h-3 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
+
           <span
-            className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+            className="rounded px-1.5 py-0.5 font-sans text-[10px] font-medium uppercase"
             style={{
-              backgroundColor: 'var(--bg-elevated)',
+              backgroundColor: 'var(--bg-well)',
               color: 'var(--text-secondary)',
             }}
           >
             {activeFeed === 'live' ? 'Live Paper' : 'Demo Paper'}
           </span>
           <span style={{ color: 'var(--text-muted)' }}>
-            Equity <strong style={{ color: 'var(--text-primary)' }}>{formatUsd(totalEquity)}</strong>
+            Equity <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>{formatUsd(totalEquity)}</span>
           </span>
           <span style={{ color: 'var(--text-muted)' }}>
             uPnL{' '}
-            <strong
+            <span
+              className="font-semibold"
               style={{
                 color:
                   totalUnrealizedPnl > 0
@@ -150,7 +183,7 @@ export function BottomDockPanel() {
               }}
             >
               {formatUsd(totalUnrealizedPnl, true)}
-            </strong>
+            </span>
           </span>
           <a
             href="/THIRD_PARTY_NOTICES.txt"
@@ -169,11 +202,11 @@ export function BottomDockPanel() {
       {actionFeedback && (
         <div
           data-testid="dock-action-feedback"
-          className="flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] font-medium"
+          className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11px] font-medium"
           style={{
             backgroundColor: actionFeedback.kind === 'ok' ? 'var(--long-bg)' : 'var(--short-bg)',
             color: actionFeedback.kind === 'ok' ? 'var(--long)' : 'var(--short)',
-            borderBottom: '1px solid var(--border-subtle)',
+            borderBottom: '1px solid var(--border-hairline)',
           }}
         >
           <span>{actionFeedback.text}</span>
@@ -191,32 +224,38 @@ export function BottomDockPanel() {
       <div className="min-h-0 flex-1 overflow-auto">
         {tab === 'positions' && (
           <>
-            {positions.length === 0 ? (
-              <div className="flex h-full min-h-[120px] items-center justify-center px-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                No open positions on {activeFeed === 'live' ? 'Live HL' : 'Demo'} paper account. Place a paper Long or Short in the Order Ticket to see live ticking PnL and chart levels.
+            {visiblePositions.length === 0 ? (
+              <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-4 text-center">
+                <Layers className="h-[18px] w-[18px]" style={{ color: 'var(--text-muted)' }} />
+                <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  No open positions{currentMarketOnly ? ` on ${activeCoin}` : ''}
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Place a paper Long or Short on {activeFeed === 'live' ? 'Live HL' : 'Demo'} — zero wallet needed
+                </div>
               </div>
             ) : (
               <table className="w-full min-w-[660px] border-collapse text-left text-xs">
-                <thead>
+                <thead className="sticky top-0 z-10" style={{ backgroundColor: 'var(--bg-chrome)' }}>
                   <tr
-                    className="text-[10px] font-semibold uppercase tracking-wider"
+                    className="h-[30px] text-[10px] font-medium"
                     style={{
                       color: 'var(--text-muted)',
-                      borderBottom: '1px solid var(--border-subtle)',
+                      borderBottom: '1px solid var(--border-hairline)',
                     }}
                   >
-                    <th className="px-3 py-2">Market</th>
-                    <th className="px-2 py-2 text-right">Size</th>
-                    <th className="px-2 py-2 text-right">Entry</th>
-                    <th className="px-2 py-2 text-right">Mark</th>
-                    <th className="px-2 py-2 text-right">Est. Liq</th>
-                    <th className="px-2 py-2 text-right">uPnL (ROE%)</th>
-                    <th className="px-2 py-2">TP / SL</th>
-                    <th className="px-3 py-2 text-right">Actions</th>
+                    <th className="px-3 font-medium">Market</th>
+                    <th className="px-2 text-right font-medium">Size</th>
+                    <th className="px-2 text-right font-medium">Entry</th>
+                    <th className="px-2 text-right font-medium">Mark</th>
+                    <th className="px-2 text-right font-medium">Est. Liq</th>
+                    <th className="px-2 text-right font-medium">uPnL (ROE%)</th>
+                    <th className="px-2 font-medium">TP / SL</th>
+                    <th className="px-3 text-right font-medium">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {positions.map((pos) => {
+                  {visiblePositions.map((pos) => {
                     const m = markets[pos.coin];
                     const mark = m?.markPrice ?? pos.entryPrice;
                     const uPnl = calcUnrealizedPnl(pos.side, pos.sizeCoins, pos.entryPrice, mark);
@@ -227,33 +266,38 @@ export function BottomDockPanel() {
                     const closeExec = pos.side === 'long' ? quotes.bid : quotes.ask;
                     const reverseOpenExec = pos.side === 'long' ? quotes.bid : quotes.ask;
                     const hasExecQuote = closeExec > 0;
+                    const sideColor = pos.side === 'long' ? 'var(--long)' : 'var(--short)';
 
                     return (
                       <tr
                         key={pos.coin}
                         data-testid={`position-row-${pos.coin}`}
-                        style={{ borderBottom: '1px solid var(--border-subtle)' }}
+                        className="h-9 transition-colors hover:bg-[var(--bg-hover)]"
+                        style={{
+                          borderBottom: '1px solid var(--border-hairline)',
+                          boxShadow: `inset 2.5px 0 0 ${sideColor}`,
+                        }}
                       >
-                        <td className="px-3 py-2">
+                        <td className="px-3 py-1.5">
                           <button
                             type="button"
                             onClick={() => setActiveCoin(pos.coin)}
-                            className="flex items-center gap-1.5 font-semibold hover:underline"
+                            className="flex items-center gap-1.5 font-medium hover:underline"
                             style={{ color: 'var(--text-primary)' }}
                           >
                             <span
-                              className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
+                              className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
                               style={{
                                 backgroundColor: pos.side === 'long' ? 'var(--long-bg)' : 'var(--short-bg)',
-                                color: pos.side === 'long' ? 'var(--long)' : 'var(--short)',
+                                color: sideColor,
                               }}
                             >
                               {pos.side} {pos.leverage}x
                             </span>
-                            <span>{pos.coin}-PERP</span>
+                            <span className="font-semibold">{pos.coin}-PERP</span>
                           </button>
                         </td>
-                        <td className="font-mono-num px-2 py-2 text-right">
+                        <td className="font-mono-num px-2 py-1.5 text-right">
                           <div style={{ color: 'var(--text-primary)' }}>
                             {formatSize(pos.sizeCoins, mark, pos.szDecimals)} {pos.coin}
                           </div>
@@ -261,24 +305,24 @@ export function BottomDockPanel() {
                             {formatUsd(notional)}
                           </div>
                         </td>
-                        <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-primary)' }}>
+                        <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                           ${formatPrice(pos.entryPrice, pos.szDecimals)}
                         </td>
-                        <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-primary)' }}>
+                        <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                           ${formatPrice(mark, pos.szDecimals)}
                         </td>
-                        <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--warning)' }}>
+                        <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--warning)' }}>
                           ${formatPrice(pos.liqPrice, pos.szDecimals)}
                         </td>
                         <td
                           data-testid={`position-pnl-${pos.coin}`}
-                          className="font-mono-num px-2 py-2 text-right font-semibold"
+                          className="font-mono-num px-2 py-1.5 text-right font-semibold"
                           style={{ color: isProfit ? 'var(--long)' : 'var(--short)' }}
                         >
                           <div>{formatUsd(uPnl, true)}</div>
-                          <div className="text-[10px]">{formatPct(roe)}</div>
+                          <div className="text-[10px] font-normal">{formatPct(roe)}</div>
                         </td>
-                        <td className="font-mono-num px-2 py-2 text-[10px]">
+                        <td className="font-mono-num px-2 py-1.5 text-[10px]">
                           {pos.tpPrice || pos.slPrice ? (
                             <div className="flex flex-col gap-0.5">
                               {pos.tpPrice && (
@@ -297,7 +341,7 @@ export function BottomDockPanel() {
                             <span style={{ color: 'var(--text-muted)' }}>—</span>
                           )}
                         </td>
-                        <td className="px-3 py-2 text-right">
+                        <td className="px-3 py-1.5 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
@@ -320,11 +364,11 @@ export function BottomDockPanel() {
                                     : (res.error ?? 'Reverse failed'),
                                 });
                               }}
-                              className="rounded px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-45"
+                              className="h-6 rounded-md px-2 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
                               style={{
-                                backgroundColor: 'var(--bg-elevated)',
-                                border: '1px solid var(--border-strong)',
-                                color: 'var(--text-primary)',
+                                backgroundColor: 'var(--bg-chrome)',
+                                border: '1px solid var(--border-subtle)',
+                                color: 'var(--text-secondary)',
                               }}
                             >
                               Reverse
@@ -343,7 +387,7 @@ export function BottomDockPanel() {
                                     : (res.error ?? 'Close failed'),
                                 });
                               }}
-                              className="rounded px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-45"
+                              className="h-6 rounded-md px-2.5 text-[11px] font-medium transition-opacity hover:opacity-90 disabled:opacity-45"
                               style={{
                                 backgroundColor: 'var(--short-bg)',
                                 color: 'var(--short)',
@@ -364,34 +408,45 @@ export function BottomDockPanel() {
 
         {tab === 'orders' && (
           <>
-            {openOrders.length === 0 ? (
-              <div className="flex h-full min-h-[120px] items-center justify-center px-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                No resting limit orders. Click any Order Book price to pre-fill a Limit order.
+            {visibleOrders.length === 0 ? (
+              <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-4 text-center">
+                <ListOrdered className="h-[18px] w-[18px]" style={{ color: 'var(--text-muted)' }} />
+                <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  No resting limit orders{currentMarketOnly ? ` on ${activeCoin}` : ''}
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Click any Order Book price level to pre-fill a Limit order
+                </div>
               </div>
             ) : (
               <table className="w-full min-w-[560px] border-collapse text-left text-xs">
-                <thead>
+                <thead className="sticky top-0 z-10" style={{ backgroundColor: 'var(--bg-chrome)' }}>
                   <tr
-                    className="text-[10px] font-semibold uppercase tracking-wider"
+                    className="h-[30px] text-[10px] font-medium"
                     style={{
                       color: 'var(--text-muted)',
-                      borderBottom: '1px solid var(--border-subtle)',
+                      borderBottom: '1px solid var(--border-hairline)',
                     }}
                   >
-                    <th className="px-3 py-2">Market</th>
-                    <th className="px-2 py-2 text-right">Limit Price</th>
-                    <th className="px-2 py-2 text-right">Size (USD)</th>
-                    <th className="px-2 py-2 text-right">Margin</th>
-                    <th className="px-2 py-2">TP / SL</th>
-                    <th className="px-3 py-2 text-right">Action</th>
+                    <th className="px-3 font-medium">Market</th>
+                    <th className="px-2 text-right font-medium">Limit Price</th>
+                    <th className="px-2 text-right font-medium">Size (USD)</th>
+                    <th className="px-2 text-right font-medium">Margin</th>
+                    <th className="px-2 font-medium">TP / SL</th>
+                    <th className="px-3 text-right font-medium">Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {openOrders.map((ord) => (
-                    <tr key={ord.id} data-testid={`open-order-row-${ord.coin}`} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
-                      <td className="px-3 py-2 font-semibold">
+                  {visibleOrders.map((ord) => (
+                    <tr
+                      key={ord.id}
+                      data-testid={`open-order-row-${ord.coin}`}
+                      className="h-9 transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                    >
+                      <td className="px-3 py-1.5 font-medium">
                         <span
-                          className="mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
+                          className="mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
                           style={{
                             backgroundColor: ord.side === 'long' ? 'var(--long-bg)' : 'var(--short-bg)',
                             color: ord.side === 'long' ? 'var(--long)' : 'var(--short)',
@@ -399,26 +454,28 @@ export function BottomDockPanel() {
                         >
                           {ord.side} {ord.leverage}x
                         </span>
-                        {ord.coin}-PERP
+                        <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {ord.coin}-PERP
+                        </span>
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-primary)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                         ${formatPrice(ord.limitPrice, ord.szDecimals)}
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-primary)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                         {formatUsd(ord.sizeUsd)}
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-secondary)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-secondary)' }}>
                         {formatUsd(ord.reservedMargin)}
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         {ord.tpPrice ? `TP $${formatPrice(ord.tpPrice, ord.szDecimals)}` : '—'}{' '}
                         {ord.slPrice ? `SL $${formatPrice(ord.slPrice, ord.szDecimals)}` : ''}
                       </td>
-                      <td className="px-3 py-2 text-right">
+                      <td className="px-3 py-1.5 text-right">
                         <button
                           type="button"
                           onClick={() => cancelOrder(ord.id)}
-                          className="rounded px-2 py-1 text-[11px] font-semibold"
+                          className="h-6 rounded-md px-2.5 text-[11px] font-medium"
                           style={{ backgroundColor: 'var(--short-bg)', color: 'var(--short)' }}
                         >
                           Cancel
@@ -434,45 +491,52 @@ export function BottomDockPanel() {
 
         {tab === 'history' && (
           <>
-            {tradeHistory.length === 0 ? (
-              <div className="flex h-full min-h-[120px] items-center justify-center px-4 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                No paper fills recorded yet.
+            {visibleHistory.length === 0 ? (
+              <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-4 text-center">
+                <History className="h-[18px] w-[18px]" style={{ color: 'var(--text-muted)' }} />
+                <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  No paper fills yet{currentMarketOnly ? ` on ${activeCoin}` : ''}
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Executed market and limit trades appear here with fees and realized PnL
+                </div>
               </div>
             ) : (
               <table className="w-full min-w-[600px] border-collapse text-left text-xs">
-                <thead>
+                <thead className="sticky top-0 z-10" style={{ backgroundColor: 'var(--bg-chrome)' }}>
                   <tr
-                    className="text-[10px] font-semibold uppercase tracking-wider"
+                    className="h-[30px] text-[10px] font-medium"
                     style={{
                       color: 'var(--text-muted)',
-                      borderBottom: '1px solid var(--border-subtle)',
+                      borderBottom: '1px solid var(--border-hairline)',
                     }}
                   >
-                    <th className="px-3 py-2">Time</th>
-                    <th className="px-2 py-2">Market</th>
-                    <th className="px-2 py-2">Action</th>
-                    <th className="px-2 py-2 text-right">Fill Price</th>
-                    <th className="px-2 py-2 text-right">Notional</th>
-                    <th className="px-2 py-2 text-right">Fee</th>
-                    <th className="px-3 py-2 text-right">Realized PnL</th>
+                    <th className="px-3 font-medium">Time</th>
+                    <th className="px-2 font-medium">Market</th>
+                    <th className="px-2 font-medium">Action</th>
+                    <th className="px-2 text-right font-medium">Fill Price</th>
+                    <th className="px-2 text-right font-medium">Notional</th>
+                    <th className="px-2 text-right font-medium">Fee</th>
+                    <th className="px-3 text-right font-medium">Realized PnL</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {tradeHistory.map((fill) => (
+                  {visibleHistory.map((fill) => (
                     <tr
                       key={fill.id}
                       data-testid="history-row"
-                      style={{ borderBottom: '1px solid var(--border-subtle)' }}
+                      className="h-9 transition-colors hover:bg-[var(--bg-hover)]"
+                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
                     >
-                      <td className="font-mono-num px-3 py-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      <td className="font-mono-num px-3 py-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                         {formatTimestamp(fill.timestamp)}
                       </td>
-                      <td className="px-2 py-2 font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      <td className="px-2 py-1.5 font-semibold" style={{ color: 'var(--text-primary)' }}>
                         {fill.coin}-PERP
                       </td>
-                      <td className="px-2 py-2">
+                      <td className="px-2 py-1.5">
                         <span
-                          className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
+                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
                           style={{
                             backgroundColor: fill.side === 'long' ? 'var(--long-bg)' : 'var(--short-bg)',
                             color: fill.side === 'long' ? 'var(--long)' : 'var(--short)',
@@ -481,17 +545,17 @@ export function BottomDockPanel() {
                           {fill.action} · {fill.side}
                         </span>
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-primary)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                         ${formatPrice(fill.price)}
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-right" style={{ color: 'var(--text-primary)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                         {formatUsd(fill.notionalUsd)}
                       </td>
-                      <td className="font-mono-num px-2 py-2 text-right text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      <td className="font-mono-num px-2 py-1.5 text-right text-[11px]" style={{ color: 'var(--text-secondary)' }}>
                         {formatUsd(fill.feeUsd)}
                       </td>
                       <td
-                        className="font-mono-num px-3 py-2 text-right font-semibold"
+                        className="font-mono-num px-3 py-1.5 text-right font-semibold"
                         style={{
                           color:
                             fill.realizedPnl > 0

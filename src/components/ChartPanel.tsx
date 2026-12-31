@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Maximize2 } from 'lucide-react';
 import {
   CandlestickSeries,
   ColorType,
@@ -15,6 +16,7 @@ import { TIMEFRAMES, type CandleBar } from '../adapters/types';
 import { THEMES } from '../config/themes';
 import {
   calcUnrealizedPnl,
+  formatPct,
   formatPrice,
   formatUsd,
   getPricePrecision,
@@ -23,6 +25,14 @@ import {
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { useMarketStore } from '../store/marketStore';
+
+interface CrosshairOhlcv {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
 
 export function ChartPanel() {
   const activeCoin = useMarketStore((s) => s.activeCoin);
@@ -39,12 +49,15 @@ export function ChartPanel() {
   const accentColor = useBrandStore((s) => s.accentColor);
   const position = usePaperStore((s) => s.positions[activeCoin] ?? null);
 
+  const [hoveredBar, setHoveredBar] = useState<CrosshairOhlcv | null>(null);
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const lastCandleTimeRef = useRef<number>(0);
+  const lastCrosshairTimeRef = useRef<number | null>(null);
 
   // Initialize chart once
   useEffect(() => {
@@ -71,11 +84,11 @@ export function ChartPanel() {
         horzLine: { color: theme.colors.chartCrosshair, style: LineStyle.Dashed },
       },
       rightPriceScale: {
-        borderColor: theme.colors.borderSubtle,
-        scaleMargins: { top: 0.08, bottom: 0.22 },
+        borderColor: theme.colors.borderHairline,
+        scaleMargins: { top: 0.1, bottom: 0.2 },
       },
       timeScale: {
-        borderColor: theme.colors.borderSubtle,
+        borderColor: theme.colors.borderHairline,
         timeVisible: true,
         secondsVisible: false,
       },
@@ -97,7 +110,42 @@ export function ChartPanel() {
     });
 
     chart.priceScale('volume').applyOptions({
-      scaleMargins: { top: 0.82, bottom: 0 },
+      scaleMargins: { top: 0.84, bottom: 0 },
+    });
+
+    // Live crosshair OHLCV overlay (throttled to timestamp changes)
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.time || !param.seriesData) {
+        if (lastCrosshairTimeRef.current !== null) {
+          lastCrosshairTimeRef.current = null;
+          setHoveredBar(null);
+        }
+        return;
+      }
+      const t = typeof param.time === 'number' ? param.time : null;
+      if (t !== null && t === lastCrosshairTimeRef.current) return;
+      lastCrosshairTimeRef.current = t;
+
+      const candlePoint = param.seriesData.get(candleSeries) as
+        | { open?: number; high?: number; low?: number; close?: number }
+        | undefined;
+      const volPoint = param.seriesData.get(volumeSeries) as { value?: number } | undefined;
+
+      if (
+        candlePoint &&
+        typeof candlePoint.open === 'number' &&
+        typeof candlePoint.high === 'number' &&
+        typeof candlePoint.low === 'number' &&
+        typeof candlePoint.close === 'number'
+      ) {
+        setHoveredBar({
+          open: candlePoint.open,
+          high: candlePoint.high,
+          low: candlePoint.low,
+          close: candlePoint.close,
+          volume: typeof volPoint?.value === 'number' ? volPoint.value : undefined,
+        });
+      }
     });
 
     chartRef.current = chart;
@@ -124,7 +172,7 @@ export function ChartPanel() {
     };
   }, []);
 
-  // Dynamically set per-instrument price precision & minMove (P2-02: e.g. DOGE 0.04669 / 0.15)
+  // Dynamically set per-instrument price precision & minMove (P2-02)
   const refPriceForPrecision = markPrice || latestCandle?.close || candles[candles.length - 1]?.close || 0;
   const pricePrecision = refPriceForPrecision > 0 ? getPricePrecision(refPriceForPrecision, szDecimals) : 2;
   const priceMinMove = refPriceForPrecision > 0 ? getPriceTickSize(refPriceForPrecision, szDecimals) : 0.01;
@@ -161,8 +209,8 @@ export function ChartPanel() {
         vertLine: { color: theme.colors.chartCrosshair },
         horzLine: { color: theme.colors.chartCrosshair },
       },
-      rightPriceScale: { borderColor: theme.colors.borderSubtle },
-      timeScale: { borderColor: theme.colors.borderSubtle },
+      rightPriceScale: { borderColor: theme.colors.borderHairline },
+      timeScale: { borderColor: theme.colors.borderHairline },
     });
 
     candleSeries.applyOptions({
@@ -317,7 +365,11 @@ export function ChartPanel() {
     }
   }, [position, themeId, accentColor, candleVersion]);
 
-  const activeBar = latestCandle ?? candles[candles.length - 1] ?? null;
+  const activeBar = hoveredBar ?? latestCandle ?? candles[candles.length - 1] ?? null;
+  const barDeltaPct =
+    activeBar && activeBar.open > 0
+      ? ((activeBar.close - activeBar.open) / activeBar.open) * 100
+      : 0;
   const uPnl =
     position && markPrice > 0
       ? calcUnrealizedPnl(position.side, position.sizeCoins, position.entryPrice, markPrice)
@@ -327,14 +379,17 @@ export function ChartPanel() {
     <div
       data-testid="chart-panel"
       className="flex h-full w-full flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--bg-panel)' }}
+      style={{ backgroundColor: 'var(--bg-well)' }}
     >
-      {/* Toolbar */}
+      {/* Ultra-slim 30px Timeframe Toolbar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5"
-        style={{ borderBottom: '1px solid var(--border-subtle)' }}
+        className="flex h-[30px] shrink-0 items-center justify-between gap-2 px-2.5"
+        style={{
+          backgroundColor: 'var(--bg-chrome)',
+          borderBottom: '1px solid var(--border-hairline)',
+        }}
       >
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           {TIMEFRAMES.map((tf) => {
             const active = tf === activeTimeframe;
             return (
@@ -343,9 +398,9 @@ export function ChartPanel() {
                 type="button"
                 data-testid={`tf-btn-${tf}`}
                 onClick={() => setActiveTimeframe(tf)}
-                className="rounded px-2 py-0.5 font-mono-num text-[11px] font-semibold transition-colors"
+                className="rounded-md px-2 py-0.5 font-mono-num text-[11px] font-medium transition-colors"
                 style={{
-                  backgroundColor: active ? 'var(--bg-hover)' : 'transparent',
+                  backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
                   color: active ? 'var(--accent)' : 'var(--text-secondary)',
                 }}
               >
@@ -355,28 +410,11 @@ export function ChartPanel() {
           })}
         </div>
 
-        {/* OHLCV Compact Strip */}
-        <div className="hidden items-center gap-2.5 font-mono-num text-[11px] sm:flex">
-          {activeBar && (
-            <>
-              <span style={{ color: 'var(--text-muted)' }}>
-                O <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.open, szDecimals)}</span>
-              </span>
-              <span style={{ color: 'var(--text-muted)' }}>
-                H <span style={{ color: 'var(--long)' }}>{formatPrice(activeBar.high, szDecimals)}</span>
-              </span>
-              <span style={{ color: 'var(--text-muted)' }}>
-                L <span style={{ color: 'var(--short)' }}>{formatPrice(activeBar.low, szDecimals)}</span>
-              </span>
-              <span style={{ color: 'var(--text-muted)' }}>
-                C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close, szDecimals)}</span>
-              </span>
-            </>
-          )}
+        <div className="flex items-center gap-2">
           {position && uPnl !== null && (
             <span
               data-testid="chart-position-pill"
-              className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+              className="font-mono-num rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
               style={{
                 backgroundColor: position.side === 'long' ? 'var(--long-bg)' : 'var(--short-bg)',
                 color: position.side === 'long' ? 'var(--long)' : 'var(--short)',
@@ -385,11 +423,59 @@ export function ChartPanel() {
               {position.side.toUpperCase()} @ {formatPrice(position.entryPrice, szDecimals)} · {formatUsd(uPnl, true)}
             </span>
           )}
+          <button
+            type="button"
+            title="Fit chart content"
+            onClick={() => chartRef.current?.timeScale().fitContent()}
+            className="ph-ghost-btn flex h-6 w-6 items-center justify-center rounded-md"
+          >
+            <Maximize2 className="h-3 w-3" />
+          </button>
         </div>
       </div>
 
-      {/* Canvas Container */}
-      <div ref={containerRef} className="relative min-h-[240px] flex-1 w-full" />
+      {/* Canvas Container + Floating Top-Left Live OHLCV Overlay */}
+      <div className="relative min-h-[200px] flex-1 w-full">
+        {activeBar && (
+          <div
+            data-testid="chart-ohlcv-overlay"
+            className="pointer-events-none absolute left-2.5 top-2 z-10 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-md px-2 py-0.5 font-mono-num text-[11px]"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--bg-well) 78%, transparent)',
+            }}
+          >
+            <span style={{ color: 'var(--text-muted)' }}>
+              O <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.open, szDecimals)}</span>
+            </span>
+            <span style={{ color: 'var(--text-muted)' }}>
+              H <span style={{ color: 'var(--long)' }}>{formatPrice(activeBar.high, szDecimals)}</span>
+            </span>
+            <span style={{ color: 'var(--text-muted)' }}>
+              L <span style={{ color: 'var(--short)' }}>{formatPrice(activeBar.low, szDecimals)}</span>
+            </span>
+            <span style={{ color: 'var(--text-muted)' }}>
+              C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close, szDecimals)}</span>
+            </span>
+            <span
+              className="hidden sm:inline"
+              style={{ color: barDeltaPct >= 0 ? 'var(--long)' : 'var(--short)' }}
+            >
+              {formatPct(barDeltaPct)}
+            </span>
+            {activeBar.volume !== undefined && (
+              <span className="hidden md:inline" style={{ color: 'var(--text-muted)' }}>
+                V{' '}
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  {activeBar.volume >= 1000
+                    ? `${(activeBar.volume / 1000).toFixed(1)}K`
+                    : activeBar.volume.toFixed(1)}
+                </span>
+              </span>
+            )}
+          </div>
+        )}
+        <div ref={containerRef} className="h-full w-full" />
+      </div>
     </div>
   );
 }

@@ -74,4 +74,14 @@ describe('MobileWorkspace click-to-limit handoff (P2-03)', () => {
     const limitInput = screen.getByTestId('limit-price-input') as HTMLInputElement;
     expect(limitInput.value).toBe('3399.5');
   });
+
+  it('jumps from sticky mobile Short button on Chart directly to Trade tab with Short pre-selected', () => {
+    render(<MobileWorkspace />);
+
+    expect(screen.getByTestId('mobile-quick-trade-bar')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('mobile-quick-short'));
+
+    const submitBtn = screen.getByTestId('submit-order-btn');
+    expect(submitBtn.textContent).toContain('Short ETH');
+  });
 });

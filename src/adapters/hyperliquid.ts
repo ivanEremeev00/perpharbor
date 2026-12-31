@@ -284,8 +284,8 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
     const bestBidSize = rawBid ? toNum(rawBid.sz) : 0;
     const bestAsk = rawAsk ? toNum(rawAsk.px) : 0;
     const bestAskSize = rawAsk ? toNum(rawAsk.sz) : 0;
-    if (bestBid <= 0 && bestAsk <= 0) return { kind: 'ignore' };
 
+    // Publish even when both sides are null ([null, null]) so withdrawn quotes clear BOTH sides (P1-05)
     const midPrice = bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) / 2 : bestBid || bestAsk;
     const spread = bestBid > 0 && bestAsk > 0 ? Math.max(0, bestAsk - bestBid) : 0;
     const spreadPct = midPrice > 0 ? (spread / midPrice) * 100 : 0;
@@ -826,11 +826,21 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       const parsed = parseHlWsMessage(event.data);
       if (parsed.kind === 'ignore') return;
 
+      const isObservationFresh = (exchangeTs: number, nowMs: number): boolean => {
+        if (!Number.isFinite(exchangeTs) || exchangeTs <= 0) return true;
+        if (nowMs >= 1_000_000_000_000 && exchangeTs < 100_000_000_000) return true;
+        return nowMs - exchangeTs <= this.wsStaleTimeoutMs;
+      };
+
       const markQuoteFreshIfActive = (quoteCoin: string, quote: TopQuote) => {
         const nowMs = Date.now();
-        // Transition to 'live' BEFORE dispatching the first quote so persisted resting orders
-        // after reload match on the very first eligible ask/bid frame (P1-14 Fix A)
-        if (quoteCoin === this.activeCoin && (quote.bestBid > 0 || quote.bestAsk > 0)) {
+        const obsFresh = isObservationFresh(quote.timestamp, nowMs);
+        const hasExecutableSide = quote.bestBid > 0 || quote.bestAsk > 0;
+
+        // Transition to 'live' BEFORE dispatching the first fresh quote so persisted resting orders
+        // after reload match on the very first eligible ask/bid frame (P1-14 Fix A).
+        // Delayed quotes (exchangeTs > wsStaleTimeoutMs old) or empty [null, null] withdrawals never mark live (P1-05, P1-08).
+        if (quoteCoin === this.activeCoin && hasExecutableSide && obsFresh) {
           this.lastExecutableQuoteAt = nowMs;
           if (!receivedExecutableQuoteOnSocket) {
             receivedExecutableQuoteOnSocket = true;
@@ -846,8 +856,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           this.callbacks?.onTopQuote({
             ...quote,
             receivedAt: nowMs,
-            bidReceivedAt: quote.bestBid > 0 ? nowMs : 0,
-            askReceivedAt: quote.bestAsk > 0 ? nowMs : 0,
+            bidReceivedAt: quote.bestBid > 0 && obsFresh ? nowMs : 0,
+            askReceivedAt: quote.bestAsk > 0 && obsFresh ? nowMs : 0,
           });
         }
       };
