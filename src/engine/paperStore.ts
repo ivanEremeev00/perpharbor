@@ -92,9 +92,8 @@ export interface PaperFill {
 }
 
 export interface ConsumedQuoteEntry {
-  exchangeTs: number;
-  price: number;
-  consumedCoins: number;
+  timestamp: number;
+  byPrice: Record<string, number>;
 }
 
 export interface PaperAccountLedger {
@@ -430,11 +429,37 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
         continue;
       }
       const e = rawEntry as Record<string, unknown>;
-      if (isFinitePositive(e.exchangeTs) && isFinitePositive(e.price) && isFinitePositive(e.consumedCoins)) {
+      // New schema: { timestamp, byPrice: Record<string, number> } (P1-14)
+      if (
+        isFinitePositive(e.timestamp) &&
+        e.byPrice &&
+        typeof e.byPrice === 'object' &&
+        !Array.isArray(e.byPrice)
+      ) {
+        const cleanByPrice: Record<string, number> = {};
+        let entryHadBadPrice = false;
+        for (const [pKey, qty] of Object.entries(e.byPrice as Record<string, unknown>).slice(-64)) {
+          const parsedPx = Number(pKey);
+          if (isFinitePositive(parsedPx) && isFinitePositive(qty)) {
+            cleanByPrice[priceKey(parsedPx)] = qty;
+          } else {
+            entryHadBadPrice = true;
+          }
+        }
+        if (entryHadBadPrice) recovered = true;
         consumedQuotes[k] = {
-          exchangeTs: e.exchangeTs,
-          price: e.price,
-          consumedCoins: e.consumedCoins,
+          timestamp: e.timestamp,
+          byPrice: cleanByPrice,
+        };
+      } else if (
+        // Legacy migration: { exchangeTs, price, consumedCoins }
+        isFinitePositive(e.exchangeTs) &&
+        isFinitePositive(e.price) &&
+        isFinitePositive(e.consumedCoins)
+      ) {
+        consumedQuotes[k] = {
+          timestamp: e.exchangeTs,
+          byPrice: { [priceKey(e.price)]: e.consumedCoins },
         };
       } else {
         recovered = true;
@@ -996,49 +1021,67 @@ function consumedKey(coin: string, quoteSide: 'bid' | 'ask'): string {
   return `${coin}:${quoteSide}`;
 }
 
+function priceKey(price: number): string {
+  return String(Number(price.toPrecision(12)));
+}
+
+function isSnapshotStaleForSide(
+  consumedQuotes: Record<string, ConsumedQuoteEntry>,
+  coin: string,
+  quoteSide: 'bid' | 'ask',
+  snapshotTs: number | undefined,
+): boolean {
+  if (typeof snapshotTs !== 'number' || !Number.isFinite(snapshotTs) || snapshotTs <= 0) {
+    return false;
+  }
+  const prior = consumedQuotes[consumedKey(coin, quoteSide)];
+  return prior !== undefined && snapshotTs < prior.timestamp;
+}
+
 function getRemainingObservedLiquidity(
   consumedQuotes: Record<string, ConsumedQuoteEntry>,
   coin: string,
   quoteSide: 'bid' | 'ask',
-  exchangeTs: number | undefined,
+  snapshotTs: number | undefined,
   price: number,
   reportedSize: number,
   szDecimals: number,
 ): number {
   if (!Number.isFinite(reportedSize) || reportedSize <= 0) return 0;
-  if (typeof exchangeTs !== 'number' || !Number.isFinite(exchangeTs) || exchangeTs <= 0) {
+  if (typeof snapshotTs !== 'number' || !Number.isFinite(snapshotTs) || snapshotTs <= 0) {
     return reportedSize;
   }
-  const key = consumedKey(coin, quoteSide);
-  const prior = consumedQuotes[key];
+  const prior = consumedQuotes[consumedKey(coin, quoteSide)];
   if (!prior) return reportedSize;
   // Reject ANY older exchange timestamp below the persisted side's timestamp regardless of price (P1-14)
-  if (exchangeTs < prior.exchangeTs) {
+  if (snapshotTs < prior.timestamp) {
     return 0;
   }
-  if (exchangeTs > prior.exchangeTs) {
+  // Newer exchange timestamp resets liquidity for this side
+  if (snapshotTs > prior.timestamp) {
     return reportedSize;
   }
-  // Equal timestamp: deduplicate exact same price; allow distinct price levels within same snapshot
-  if (prior.price === price) {
-    return subtractSizeCoins(reportedSize, prior.consumedCoins, szDecimals);
-  }
-  return reportedSize;
+  // Equal timestamp: subtract already-consumed quantity at this exact price level (P1-14)
+  const alreadyConsumed = prior.byPrice[priceKey(price)] ?? 0;
+  if (alreadyConsumed <= 0) return reportedSize;
+  return subtractSizeCoins(reportedSize, alreadyConsumed, szDecimals);
 }
 
 function withRecordedConsumedLiquidity(
   consumedQuotes: Record<string, ConsumedQuoteEntry>,
   coin: string,
   quoteSide: 'bid' | 'ask',
-  exchangeTs: number | undefined,
+  snapshotTs: number | undefined,
   price: number,
   filledCoins: number,
   szDecimals: number,
 ): Record<string, ConsumedQuoteEntry> {
   if (
-    typeof exchangeTs !== 'number' ||
-    !Number.isFinite(exchangeTs) ||
-    exchangeTs <= 0 ||
+    typeof snapshotTs !== 'number' ||
+    !Number.isFinite(snapshotTs) ||
+    snapshotTs <= 0 ||
+    !Number.isFinite(price) ||
+    price <= 0 ||
     !Number.isFinite(filledCoins) ||
     filledCoins <= 0
   ) {
@@ -1046,24 +1089,27 @@ function withRecordedConsumedLiquidity(
   }
   const key = consumedKey(coin, quoteSide);
   const prior = consumedQuotes[key];
-  let nextEntry: ConsumedQuoteEntry;
-  if (prior && prior.exchangeTs === exchangeTs && prior.price === price) {
-    nextEntry = {
-      exchangeTs,
-      price,
-      consumedCoins: addSizeCoins(prior.consumedCoins, filledCoins, szDecimals),
-    };
-  } else if (!prior || exchangeTs >= prior.exchangeTs) {
-    nextEntry = {
-      exchangeTs,
-      price,
-      consumedCoins: filledCoins,
-    };
-  } else {
+  if (prior && snapshotTs < prior.timestamp) {
     return consumedQuotes;
   }
 
-  const nextMap: Record<string, ConsumedQuoteEntry> = { ...consumedQuotes, [key]: nextEntry };
+  const pKey = priceKey(price);
+  const baseByPrice: Record<string, number> =
+    prior && snapshotTs === prior.timestamp ? { ...prior.byPrice } : {};
+  const prevAtPrice = baseByPrice[pKey] ?? 0;
+  baseByPrice[pKey] =
+    prevAtPrice > 0 ? addSizeCoins(prevAtPrice, filledCoins, szDecimals) : filledCoins;
+
+  const pKeys = Object.keys(baseByPrice);
+  if (pKeys.length > 64) {
+    const oldestPrice = pKeys[0];
+    if (oldestPrice) delete baseByPrice[oldestPrice];
+  }
+
+  const nextMap: Record<string, ConsumedQuoteEntry> = {
+    ...consumedQuotes,
+    [key]: { timestamp: snapshotTs, byPrice: baseByPrice },
+  };
   const keys = Object.keys(nextMap);
   if (keys.length > 100) {
     const oldestKey = keys[0];
@@ -1145,6 +1191,12 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       : 0;
 
     const ledger = s.accounts[feed];
+    const quoteSide: 'bid' | 'ask' = input.side === 'long' ? 'ask' : 'bid';
+    // Reject manual Market order against any snapshot older than the persisted side timestamp (P1-14)
+    if (isSnapshotStaleForSide(ledger.consumedQuotes, input.coin, quoteSide, input.quoteTimestamp)) {
+      return { ok: false, error: 'Executable quote is older than last filled snapshot — waiting for newer quote' };
+    }
+
     const { next, result } = executeFillOnLedger(ledger, {
       coin: input.coin,
       side: input.side,
@@ -1162,7 +1214,19 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     });
 
     if (result.ok) {
-      const nextAccounts = { ...s.accounts, [feed]: next };
+      const updatedLedger: PaperAccountLedger = {
+        ...next,
+        consumedQuotes: withRecordedConsumedLiquidity(
+          next.consumedQuotes,
+          input.coin,
+          quoteSide,
+          input.quoteTimestamp,
+          input.executionPrice,
+          sizeCoins,
+          szDecimals,
+        ),
+      };
+      const nextAccounts = { ...s.accounts, [feed]: updatedLedger };
       set(projectActive(s.activeFeed, nextAccounts));
       savePaperAccounts(nextAccounts);
     }
@@ -1254,29 +1318,29 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         : (input.bookTimestamp ?? input.quoteTimestamp);
       const quoteSide: 'bid' | 'ask' = input.side === 'long' ? 'ask' : 'bid';
 
-      if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
+      if (isSnapshotStaleForSide(working.consumedQuotes, input.coin, quoteSide, effectiveQuoteTs)) {
+        // Stale snapshot (< persisted side timestamp): ZERO immediate fills across EVERY depth level (P1-14)
+        eligibleLevels = [];
+      } else if (!bboIsNewerThanBook && input.oppositeBookLevels !== undefined) {
+        // Apply unified per-price consumed liquidity guard to EVERY eligible depth level (P1-14)
         eligibleLevels = input.oppositeBookLevels
           .filter(
             (lvl) =>
               lvl.size > 0 &&
               (input.side === 'long' ? lvl.price <= limitPrice : lvl.price >= limitPrice),
           )
-          .map((lvl, idx) =>
-            idx === 0
-              ? {
-                  ...lvl,
-                  size: getRemainingObservedLiquidity(
-                    working.consumedQuotes,
-                    input.coin,
-                    quoteSide,
-                    effectiveQuoteTs,
-                    lvl.price,
-                    lvl.size,
-                    szDecimals,
-                  ),
-                }
-              : lvl,
-          )
+          .map((lvl) => ({
+            ...lvl,
+            size: getRemainingObservedLiquidity(
+              working.consumedQuotes,
+              input.coin,
+              quoteSide,
+              effectiveQuoteTs,
+              lvl.price,
+              lvl.size,
+              szDecimals,
+            ),
+          }))
           .filter((lvl) => lvl.size > 0);
       } else if (typeof explicitTopSize === 'number') {
         // Explicit 0 size fills 0 coins (never falls back to unlimited!) (P1-14)
@@ -1329,21 +1393,19 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           break;
         }
         working = next;
-        // Record consumed top-level liquidity onto persisted ledger so reloads never double-fill (P1-14)
-        if (level.price === execPrice) {
-          working = {
-            ...working,
-            consumedQuotes: withRecordedConsumedLiquidity(
-              working.consumedQuotes,
-              input.coin,
-              quoteSide,
-              effectiveQuoteTs,
-              level.price,
-              fillCoins,
-              szDecimals,
-            ),
-          };
-        }
+        // Record consumed liquidity at EVERY filled price level onto persisted ledger (P1-14)
+        working = {
+          ...working,
+          consumedQuotes: withRecordedConsumedLiquidity(
+            working.consumedQuotes,
+            input.coin,
+            quoteSide,
+            effectiveQuoteTs,
+            level.price,
+            fillCoins,
+            szDecimals,
+          ),
+        };
         // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333) (P2-02)
         remainingCoins = subtractSizeCoins(remainingCoins, fillCoins, szDecimals);
         filledCoinsTotal = addSizeCoins(filledCoinsTotal, fillCoins, szDecimals);

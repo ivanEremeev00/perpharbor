@@ -672,4 +672,207 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(8);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(2);
   });
+
+  it('produces zero immediate fills for manual crossing Limit and Market orders against T-1 L2 snapshot after reload (P1-14)', () => {
+    // Start at 4 filled / 6 resting at exchange time T
+    usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 100,
+      sizeUsd: 1_000,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 104,
+      executableAsk: 105,
+    });
+
+    const T = 50_000;
+    usePaperStore.getState().processQuoteTick('live', 'BTC', 99, 100, 10, 4, 0, undefined, T);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Reload from localStorage (persisted BTC:ask timestamp = T)
+    usePaperStore.getState().reloadFromStorage();
+
+    // T-1 L2 snapshot with asks (4@98, 4@99): submit two separate $400 crossing buy limits @ 100
+    for (let i = 0; i < 2; i++) {
+      const limRes = usePaperStore.getState().placeLimitOrder({
+        coin: 'BTC',
+        side: 'long',
+        limitPrice: 100,
+        sizeUsd: 400,
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        builderFeeBps: 0,
+        executableBid: 97,
+        executableAsk: 98,
+        executableAskSize: 4,
+        quoteTimestamp: T - 1,
+        bookTimestamp: T - 1,
+        oppositeBookLevels: [
+          { price: 98, size: 4 },
+          { price: 99, size: 4 },
+        ],
+      });
+      expect(limRes.ok).toBe(true);
+    }
+    // Position MUST stay strictly at 4 (zero immediate fills from T-1!)
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
+
+    // Manual $392 Market buy against that same T-1 snapshot MUST reject with zero fill
+    const mktRes = usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: 392,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 98,
+      builderFeeBps: 0,
+      quoteTimestamp: T - 1,
+    });
+    expect(mktRes.ok).toBe(false);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+
+    // Genuinely newer T+1 Market buy DOES fill cleanly
+    const freshMkt = usePaperStore.getState().placeMarketOrder({
+      coin: 'BTC',
+      side: 'long',
+      sizeUsd: 392,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      executionPrice: 98,
+      builderFeeBps: 0,
+      quoteTimestamp: T + 1,
+    });
+    expect(freshMkt.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(8);
+  });
+
+  it('caps aggregate immediate fills at displayed multi-level depth across sequential crossing limits on both sides (P1-14)', () => {
+    const T = 80_000;
+
+    // 1. Fresh two-level ask book (2@100, 2@101): two sequential 4-coin buy limits @ 101 without book update
+    const buy1 = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 101,
+      sizeUsd: 404, // 4 coins @ 101
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 99,
+      executableAsk: 100,
+      executableAskSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 101, size: 2 },
+      ],
+    });
+    expect(buy1.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+
+    const buy2 = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 101,
+      sizeUsd: 404,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 99,
+      executableAsk: 100,
+      executableAskSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 101, size: 2 },
+      ],
+    });
+    expect(buy2.ok).toBe(true);
+    // Aggregate immediate fills MUST stop strictly at 4 (never 6!), with order 2 resting passively
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+    expect(usePaperStore.getState().openOrders).toHaveLength(1);
+    expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(4);
+
+    // Also survives reload cleanly if a third order tries the same snapshot T
+    usePaperStore.getState().reloadFromStorage();
+    const buy3 = usePaperStore.getState().placeLimitOrder({
+      coin: 'BTC',
+      side: 'long',
+      limitPrice: 101,
+      sizeUsd: 404,
+      leverage: 10,
+      maxLeverage: 40,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 99,
+      executableAsk: 100,
+      executableAskSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 101, size: 2 },
+      ],
+    });
+    expect(buy3.ok).toBe(true);
+    expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+
+    // 2. Mirrored sell-side test on fresh ETH bid book (2@100, 2@99): two sequential 4-coin sell limits @ 99
+    const sell1 = usePaperStore.getState().placeLimitOrder({
+      coin: 'ETH',
+      side: 'short',
+      limitPrice: 99,
+      sizeUsd: 396, // 4 coins @ 99
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 100,
+      executableAsk: 101,
+      executableBidSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 99, size: 2 },
+      ],
+    });
+    expect(sell1.ok).toBe(true);
+    expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(4);
+
+    const sell2 = usePaperStore.getState().placeLimitOrder({
+      coin: 'ETH',
+      side: 'short',
+      limitPrice: 99,
+      sizeUsd: 396,
+      leverage: 10,
+      maxLeverage: 25,
+      szDecimals: 4,
+      builderFeeBps: 0,
+      executableBid: 100,
+      executableAsk: 101,
+      executableBidSize: 2,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 100, size: 2 },
+        { price: 99, size: 2 },
+      ],
+    });
+    expect(sell2.ok).toBe(true);
+    // Aggregate immediate fills MUST stop strictly at 4 on sell side too (never 6!)
+    expect(usePaperStore.getState().positions.ETH?.sizeCoins).toBe(4);
+  });
 });

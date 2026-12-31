@@ -101,6 +101,10 @@ function resolveFreshExecutableQuotes(
     ? (activeTopQuote.bidReceivedAt ?? activeTopQuote.receivedAt)
     : undefined;
 
+  const effectiveSnapshotTs = useTopQuote
+    ? activeTopQuote.timestamp
+    : activeBook?.timestamp;
+
   return {
     activeTopQuote,
     activeBook,
@@ -112,6 +116,7 @@ function resolveFreshExecutableQuotes(
     bidReceivedAt,
     quoteTimestamp: activeTopQuote?.timestamp,
     bookTimestamp: activeBook?.timestamp,
+    effectiveSnapshotTs,
   };
 }
 
@@ -428,7 +433,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         builderFeeBps,
         tpPrice: parsedTp,
         slPrice: parsedSl,
-        quoteTimestamp: liveQuotes.quoteTimestamp,
+        quoteTimestamp: liveQuotes.effectiveSnapshotTs,
         quoteReceivedAt: submitQuoteReceivedAt,
       });
       if (!res.ok) {
