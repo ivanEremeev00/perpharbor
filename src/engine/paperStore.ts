@@ -200,6 +200,17 @@ const VALID_ACTIONS = new Set<string>([
   'liquidation',
 ]);
 
+const MIN_NOTIONAL_SCALE = 1e8; // 8-decimal fixed scale: 1e8 === $1.00 exact
+
+function toScaledNotional(notionalUsd: number): number {
+  if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) return 0;
+  return Math.round(notionalUsd * MIN_NOTIONAL_SCALE);
+}
+
+function isAtLeastMinNotionalUsd(notionalUsd: number): boolean {
+  return toScaledNotional(notionalUsd) >= MIN_NOTIONAL_SCALE;
+}
+
 function makeEmptyLedger(): PaperAccountLedger {
   return {
     cashBalance: STARTING_PAPER_EQUITY,
@@ -591,7 +602,7 @@ function executeFillOnLedger(
   if (!isFinitePositive(executionPrice)) {
     return { next: ledger, result: { ok: false, error: 'Waiting for live market price' } };
   }
-  if (quantizedCoins <= 0 || (!params.skipMinNotionalCheck && sizeUsd < 1)) {
+  if (quantizedCoins <= 0 || (!params.skipMinNotionalCheck && !isAtLeastMinNotionalUsd(sizeUsd))) {
     return { next: ledger, result: { ok: false, error: 'Minimum quantized order size is $1.00' } };
   }
 
@@ -1292,7 +1303,11 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Executable quote expired — waiting for fresh quote' };
     }
 
-    if (!isFinitePositive(input.executionPrice) || requestedCoins <= 0 || requestedCoins * input.executionPrice < 1) {
+    if (
+      !isFinitePositive(input.executionPrice) ||
+      requestedCoins <= 0 ||
+      !isAtLeastMinNotionalUsd(requestedCoins * input.executionPrice)
+    ) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
 
@@ -1324,23 +1339,23 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
     }
 
-    // Plan constituent lot fills and enforce the $1 minimum at the AGGREGATE executable order level (P2-1)
+    // Plan constituent lot fills and enforce the inclusive $1.00 minimum at 8-decimal integer precision (P2-1, P2)
     const plannedFills: { price: number; coins: number }[] = [];
     let planRemaining = requestedCoins;
-    let plannedNotionalUsd = 0;
+    let plannedNotionalScaled = 0;
     for (const level of eligibleLevels) {
       if (planRemaining <= 0) break;
       const sliceCoins = quantizeSize(Math.min(planRemaining, level.size), szDecimals);
       if (sliceCoins <= 0) continue;
       plannedFills.push({ price: level.price, coins: sliceCoins });
-      plannedNotionalUsd += sliceCoins * level.price;
+      plannedNotionalScaled += toScaledNotional(sliceCoins * level.price);
       planRemaining = subtractSizeCoins(planRemaining, sliceCoins, szDecimals);
     }
 
     if (plannedFills.length === 0) {
       return { ok: false, error: 'No remaining executable liquidity at current snapshot — waiting for newer quote' };
     }
-    if (plannedNotionalUsd < 1) {
+    if (plannedNotionalScaled < MIN_NOTIONAL_SCALE) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
 
@@ -1434,7 +1449,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Enter a valid limit price' };
     }
     const requestedCoins = quantizeSize(input.sizeUsd / limitPrice, szDecimals);
-    if (requestedCoins <= 0 || requestedCoins * limitPrice < 1) {
+    if (requestedCoins <= 0 || !isAtLeastMinNotionalUsd(requestedCoins * limitPrice)) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
 
@@ -1590,7 +1605,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
       // Rest any unfilled residual on the book ONLY if it passes margin, bracket, and tier checks
       let residualCommitted = false;
-      if (remainingCoins > 0 && remainingCoins * limitPrice >= 1) {
+      if (remainingCoins > 0 && isAtLeastMinNotionalUsd(remainingCoins * limitPrice)) {
         const resBracket = validateBracketPrices(input.side, limitPrice, quantizedTp, quantizedSl);
         const residualUsd = remainingCoins * limitPrice;
         if (resBracket.valid && residualUsd <= tierCap + 1e-6) {
@@ -2005,11 +2020,11 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           availableLiq === Infinity
             ? order.sizeCoins
             : quantizeSize(Math.min(order.sizeCoins, availableLiq), order.szDecimals);
-        if (fillCoins <= 0 || fillCoins * order.limitPrice < 1) continue;
+        if (fillCoins <= 0 || !isAtLeastMinNotionalUsd(fillCoins * order.limitPrice)) continue;
 
         const leftAfterFill = subtractSizeCoins(order.sizeCoins, fillCoins, order.szDecimals);
         const isExactFullFill = leftAfterFill <= 0;
-        const isUnrestableDust = !isExactFullFill && leftAfterFill * order.limitPrice < 1;
+        const isUnrestableDust = !isExactFullFill && !isAtLeastMinNotionalUsd(leftAfterFill * order.limitPrice);
 
         const fillRatio = isExactFullFill ? 1 : Math.min(1, fillCoins / order.sizeCoins);
         const usedMargin = isExactFullFill ? order.reservedMargin : order.reservedMargin * fillRatio;

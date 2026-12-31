@@ -68,6 +68,8 @@ export interface TopQuote {
   /** Per-side local receipt timestamps in ms (0 when side was withdrawn/absent) (P1-05, P1-08) */
   bidReceivedAt?: number;
   askReceivedAt?: number;
+  /** Feed source that produced this top quote ('bbo' takes precedence over 'l2' at equal timestamps) (P1) */
+  source?: 'bbo' | 'l2';
 }
 
 export interface TradeTick {

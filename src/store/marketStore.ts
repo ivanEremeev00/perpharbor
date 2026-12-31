@@ -93,8 +93,18 @@ export function mergeMonotonicTopQuote(
   existing: TopQuote | null | undefined,
   incoming: TopQuote,
 ): TopQuote {
-  if (existing && existing.coin === incoming.coin && incoming.timestamp < existing.timestamp) {
-    return existing;
+  if (existing && existing.coin === incoming.coin) {
+    if (incoming.timestamp < existing.timestamp) {
+      return existing;
+    }
+    // Preserve explicit BBO precedence when an L2-derived quote arrives at the exact same timestamp (P1)
+    if (
+      incoming.timestamp === existing.timestamp &&
+      existing.source === 'bbo' &&
+      incoming.source === 'l2'
+    ) {
+      return existing;
+    }
   }
   return incoming;
 }

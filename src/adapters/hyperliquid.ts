@@ -397,6 +397,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private quoteWindowStartAt = 0;
   /** Highest exchange quote timestamp emitted per coin for monotonic L2 vs BBO ordering (P1-14) */
   private maxQuoteExchangeTsByCoin: Map<string, number> = new Map();
+  private maxExplicitBboTsByCoin: Map<string, number> = new Map();
 
   // Independent cancellation tokens for metadata vs candle snapshots (P1-04)
   private metaGen = 0;
@@ -438,6 +439,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.marketsCache = {};
     this.subscribedBboCoins.clear();
     this.maxQuoteExchangeTsByCoin.clear();
+    this.maxExplicitBboTsByCoin.clear();
     this.lastExecutableQuoteAt = 0;
     this.quoteWindowStartAt = Date.now();
 
@@ -488,6 +490,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.subscribedTimeframe = null;
     this.subscribedBboCoins.clear();
     this.maxQuoteExchangeTsByCoin.clear();
+    this.maxExplicitBboTsByCoin.clear();
 
     this.metaGen += 1;
     this.metaAbort?.abort();
@@ -832,7 +835,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
         return nowMs - exchangeTs <= this.wsStaleTimeoutMs;
       };
 
-      const markQuoteFreshIfActive = (quoteCoin: string, quote: TopQuote) => {
+      const markQuoteFreshIfActive = (quoteCoin: string, quote: TopQuote, source: 'bbo' | 'l2') => {
         const nowMs = Date.now();
         const obsFresh = isObservationFresh(quote.timestamp, nowMs);
         const hasExecutableSide = quote.bestBid > 0 || quote.bestAsk > 0;
@@ -850,11 +853,20 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           }
         }
         const prevTs = this.maxQuoteExchangeTsByCoin.get(quoteCoin) ?? 0;
-        // Enforce monotonic exchange timestamp so an older L2 never overwrites a newer BBO (P1-14)
+        const prevExplicitBboTs = this.maxExplicitBboTsByCoin.get(quoteCoin) ?? 0;
+
+        // Enforce monotonic exchange timestamp AND preserve explicit BBO priority over equal-timestamp L2 (P1, P1-14)
+        if (source === 'l2' && quote.timestamp <= prevExplicitBboTs) {
+          return;
+        }
         if (quote.timestamp >= prevTs) {
           this.maxQuoteExchangeTsByCoin.set(quoteCoin, quote.timestamp);
+          if (source === 'bbo') {
+            this.maxExplicitBboTsByCoin.set(quoteCoin, Math.max(prevExplicitBboTs, quote.timestamp));
+          }
           this.callbacks?.onTopQuote({
             ...quote,
+            source,
             receivedAt: nowMs,
             bidReceivedAt: quote.bestBid > 0 && obsFresh ? nowMs : 0,
             askReceivedAt: quote.bestAsk > 0 && obsFresh ? nowMs : 0,
@@ -892,24 +904,28 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
           const bestBid = parsed.book.bids[0]?.price ?? 0;
           const bestAsk = parsed.book.asks[0]?.price ?? 0;
           if (bestBid > 0 || bestAsk > 0) {
-            markQuoteFreshIfActive(parsed.book.coin, {
-              coin: parsed.book.coin,
-              bestBid,
-              bestBidSize: parsed.book.bids[0]?.size ?? 0,
-              bestAsk,
-              bestAskSize: parsed.book.asks[0]?.size ?? 0,
-              midPrice: parsed.book.midPrice,
-              spread: parsed.book.spread,
-              spreadPct: parsed.book.spreadPct,
-              timestamp: parsed.book.timestamp,
-            });
+            markQuoteFreshIfActive(
+              parsed.book.coin,
+              {
+                coin: parsed.book.coin,
+                bestBid,
+                bestBidSize: parsed.book.bids[0]?.size ?? 0,
+                bestAsk,
+                bestAskSize: parsed.book.asks[0]?.size ?? 0,
+                midPrice: parsed.book.midPrice,
+                spread: parsed.book.spread,
+                spreadPct: parsed.book.spreadPct,
+                timestamp: parsed.book.timestamp,
+              },
+              'l2',
+            );
           }
         }
       } else if (parsed.kind === 'bbo') {
         if (parsed.quote.coin === this.activeCoin || this.watchedCoins.has(parsed.quote.coin)) {
           // BBO updates ONLY the separately timestamped top quote; never prunes L2 depth (P1-03)
           // Also delivers executable quotes for off-screen watched positions (P1-08)
-          markQuoteFreshIfActive(parsed.quote.coin, parsed.quote);
+          markQuoteFreshIfActive(parsed.quote.coin, parsed.quote, 'bbo');
         }
       } else if (parsed.kind === 'trades') {
         const filtered = parsed.trades.filter((t) => t.coin === this.activeCoin);

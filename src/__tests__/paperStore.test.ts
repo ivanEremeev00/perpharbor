@@ -1211,4 +1211,74 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     expect(lvl2Only.message).toContain('$101');
     expect(lvl2Only.message).not.toContain('$100');
   });
+
+  it('enforces inclusive $1.00 aggregate Market minimum at exact decimal precision (0.99998 reject, 1.00000 fill, 1.00002 fill) (P2)', () => {
+    const T = 98_000;
+
+    // 1. Below minimum: 3 * 0.20042 + 2 * 0.19936 = 0.99998 -> REJECTED with 0 fills & 0 fees
+    const belowMin = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'short',
+      sizeUsd: 1.0021, // 5 DOGE @ 0.20042
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.20042,
+      builderFeeBps: 0,
+      executableSize: 3,
+      quoteTimestamp: T,
+      bookTimestamp: T,
+      oppositeBookLevels: [
+        { price: 0.20042, size: 3 },
+        { price: 0.19936, size: 2 },
+      ],
+    });
+    expect(belowMin.ok).toBe(false);
+    expect(usePaperStore.getState().positions.DOGE).toBeUndefined();
+    expect(usePaperStore.getState().tradeHistory).toHaveLength(0);
+
+    // 2. Exact boundary: 3 * 0.20042 + 2 * 0.19937 = 1.00000 (0.9999999999999999 in IEEE-754) -> FILLS cleanly!
+    const exactMin = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'short',
+      sizeUsd: 1.0021, // 5 DOGE @ 0.20042
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.20042,
+      builderFeeBps: 0,
+      executableSize: 3,
+      quoteTimestamp: T + 1,
+      bookTimestamp: T + 1,
+      oppositeBookLevels: [
+        { price: 0.20042, size: 3 },
+        { price: 0.19937, size: 2 },
+      ],
+    });
+    expect(exactMin.ok).toBe(true);
+    expect(exactMin.filledSize).toBe(5);
+    expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(5);
+
+    // 3. Above minimum: 3 * 0.20042 + 2 * 0.19938 = 1.00002 -> FILLS cleanly!
+    const aboveMin = usePaperStore.getState().placeMarketOrder({
+      coin: 'DOGE',
+      side: 'short',
+      sizeUsd: 1.0021, // 5 DOGE @ 0.20042
+      leverage: 5,
+      maxLeverage: 10,
+      szDecimals: 0,
+      executionPrice: 0.20042,
+      builderFeeBps: 0,
+      executableSize: 3,
+      quoteTimestamp: T + 2,
+      bookTimestamp: T + 2,
+      oppositeBookLevels: [
+        { price: 0.20042, size: 3 },
+        { price: 0.19938, size: 2 },
+      ],
+    });
+    expect(aboveMin.ok).toBe(true);
+    expect(aboveMin.filledSize).toBe(5);
+    expect(usePaperStore.getState().positions.DOGE?.sizeCoins).toBe(10);
+  });
 });

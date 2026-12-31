@@ -978,4 +978,240 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     controller.stop();
     expect(statuses).toContain('fallback_demo');
   });
+
+  it('preserves explicit BBO precedence identically for both L2-then-BBO and BBO-then-L2 arrival orders at equal timestamp T (P1)', () => {
+    usePaperStore.getState().setActiveFeed('live');
+    usePaperStore.getState().setLiveExecutionPaused(false);
+    const runOrderScenario = (
+      order: 'l2-first' | 'bbo-first',
+      bboPayload: { bid: [string, string]; ask: [string, string] },
+    ) => {
+      const T = Date.now();
+      let sock: MockWebSocket | null = null;
+      let latestBook: OrderBookSnapshot | null = null;
+      let latestQuote: TopQuote | null = null;
+
+      const adapter = new HyperliquidPublicAdapter({
+        fetchImpl: vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => [],
+        }) as unknown as typeof fetch,
+        webSocketFactory: () => {
+          sock = new MockWebSocket();
+          return sock as unknown as WebSocket;
+        },
+        maxReconnectAttempts: 0,
+      });
+
+      const callbacks: FeedCallbacks = {
+        onStatus: () => {},
+        onMarkets: () => {},
+        onMarkPrices: () => {},
+        onMids: () => {},
+        onTopQuote: (q) => {
+          latestQuote = mergeMonotonicTopQuote(latestQuote, q);
+        },
+        onOrderBook: (book) => {
+          latestBook = book;
+        },
+        onTrades: () => {},
+        onCandlesSnapshot: () => {},
+        onCandleUpdate: () => {},
+      };
+
+      adapter.connect('BTC', '15m', callbacks);
+      sock!.triggerOpen();
+
+      const l2Msg = {
+        channel: 'l2Book',
+        data: {
+          coin: 'BTC',
+          time: T,
+          levels: [
+            [
+              { px: '101', sz: '2', n: 1 },
+              { px: '100', sz: '2', n: 1 },
+              { px: '98', sz: '2', n: 1 },
+            ],
+            [
+              { px: '100', sz: '2', n: 1 },
+              { px: '101', sz: '2', n: 1 },
+              { px: '103', sz: '2', n: 1 },
+            ],
+          ],
+        },
+      };
+
+      const bboMsg = {
+        channel: 'bbo',
+        data: {
+          coin: 'BTC',
+          time: T,
+          bbo: [
+            { px: bboPayload.bid[0], sz: bboPayload.bid[1], n: 1 },
+            { px: bboPayload.ask[0], sz: bboPayload.ask[1], n: 1 },
+          ],
+        },
+      };
+
+      if (order === 'l2-first') {
+        sock!.triggerMessage(l2Msg);
+        sock!.triggerMessage(bboMsg);
+      } else {
+        sock!.triggerMessage(bboMsg);
+        sock!.triggerMessage(l2Msg);
+      }
+
+      adapter.disconnect();
+      return {
+        T,
+        book: latestBook as OrderBookSnapshot | null,
+        quote: latestQuote as TopQuote | null,
+      };
+    };
+
+    // 1. Buy price conflict: BBO ask 2@102 vs L2 asks 2@100, 2@101, 2@103 -> BOTH orders avg 102.50!
+    for (const order of ['l2-first', 'bbo-first'] as const) {
+      const { book, quote } = runOrderScenario(order, { bid: ['99', '2'], ask: ['102', '2'] });
+      expect(quote?.bestAsk).toBe(102);
+      expect(quote?.bestAskSize).toBe(2);
+      expect(book?.asks).toHaveLength(3);
+
+      // Market buy 4
+      usePaperStore.getState().resetAccount('live');
+      const mktBuy = usePaperStore.getState().placeMarketOrder({
+        coin: 'BTC',
+        side: 'long',
+        sizeUsd: 408, // 4 @ 102
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        executionPrice: quote!.bestAsk,
+        builderFeeBps: 0,
+        executableSize: quote!.bestAskSize,
+        quoteTimestamp: quote!.timestamp,
+        bookTimestamp: book!.timestamp,
+        oppositeBookLevels: book!.asks.map((l) => ({ price: l.price, size: l.size })),
+      });
+      expect(mktBuy.ok).toBe(true);
+      expect(mktBuy.avgFillPrice).toBeCloseTo(102.5, 6);
+      expect(usePaperStore.getState().positions.BTC?.entryPrice).toBeCloseTo(102.5, 6);
+
+      // Crossing Limit buy 4 @ 103
+      usePaperStore.getState().resetAccount('live');
+      const limBuy = usePaperStore.getState().placeLimitOrder({
+        coin: 'BTC',
+        side: 'long',
+        limitPrice: 103,
+        sizeUsd: 412, // 4 @ 103
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        builderFeeBps: 0,
+        executableBid: quote!.bestBid,
+        executableAsk: quote!.bestAsk,
+        executableAskSize: quote!.bestAskSize,
+        quoteTimestamp: quote!.timestamp,
+        bookTimestamp: book!.timestamp,
+        oppositeBookLevels: book!.asks.map((l) => ({ price: l.price, size: l.size })),
+      });
+      expect(limBuy.ok).toBe(true);
+      expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+      expect(usePaperStore.getState().positions.BTC?.entryPrice).toBeCloseTo(102.5, 6);
+    }
+
+    // 2. Sell price conflict: BBO bid 2@99 vs L2 bids 2@101, 2@100, 2@98 -> BOTH orders avg 98.50!
+    for (const order of ['l2-first', 'bbo-first'] as const) {
+      const { book, quote } = runOrderScenario(order, { bid: ['99', '2'], ask: ['102', '2'] });
+      expect(quote?.bestBid).toBe(99);
+      expect(quote?.bestBidSize).toBe(2);
+
+      // Market sell 4
+      usePaperStore.getState().resetAccount('live');
+      const mktSell = usePaperStore.getState().placeMarketOrder({
+        coin: 'BTC',
+        side: 'short',
+        sizeUsd: 396, // 4 @ 99
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        executionPrice: quote!.bestBid,
+        builderFeeBps: 0,
+        executableSize: quote!.bestBidSize,
+        quoteTimestamp: quote!.timestamp,
+        bookTimestamp: book!.timestamp,
+        oppositeBookLevels: book!.bids.map((l) => ({ price: l.price, size: l.size })),
+      });
+      expect(mktSell.ok).toBe(true);
+      expect(mktSell.avgFillPrice).toBeCloseTo(98.5, 6);
+      expect(usePaperStore.getState().positions.BTC?.entryPrice).toBeCloseTo(98.5, 6);
+
+      // Crossing Limit sell 4 @ 98
+      usePaperStore.getState().resetAccount('live');
+      const limSell = usePaperStore.getState().placeLimitOrder({
+        coin: 'BTC',
+        side: 'short',
+        limitPrice: 98,
+        sizeUsd: 392, // 4 @ 98
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        builderFeeBps: 0,
+        executableBid: quote!.bestBid,
+        executableAsk: quote!.bestAsk,
+        executableBidSize: quote!.bestBidSize,
+        quoteTimestamp: quote!.timestamp,
+        bookTimestamp: book!.timestamp,
+        oppositeBookLevels: book!.bids.map((l) => ({ price: l.price, size: l.size })),
+      });
+      expect(limSell.ok).toBe(true);
+      expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
+      expect(usePaperStore.getState().positions.BTC?.entryPrice).toBeCloseTo(98.5, 6);
+    }
+
+    // 3. Size-only conflict: BBO cuts top quantity from 2 -> 1 at same price on both sides -> buy avg 101.25, sell avg 99.75!
+    for (const order of ['l2-first', 'bbo-first'] as const) {
+      const { book, quote } = runOrderScenario(order, { bid: ['101', '1'], ask: ['100', '1'] });
+      expect(quote?.bestAsk).toBe(100);
+      expect(quote?.bestAskSize).toBe(1);
+      expect(quote?.bestBid).toBe(101);
+      expect(quote?.bestBidSize).toBe(1);
+
+      usePaperStore.getState().resetAccount('live');
+      const mktBuy = usePaperStore.getState().placeMarketOrder({
+        coin: 'BTC',
+        side: 'long',
+        sizeUsd: 400, // 4 coins: 1@100 + 2@101 + 1@103 = 405 / 4 = 101.25
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        executionPrice: quote!.bestAsk,
+        builderFeeBps: 0,
+        executableSize: quote!.bestAskSize,
+        quoteTimestamp: quote!.timestamp,
+        bookTimestamp: book!.timestamp,
+        oppositeBookLevels: book!.asks.map((l) => ({ price: l.price, size: l.size })),
+      });
+      expect(mktBuy.ok).toBe(true);
+      expect(mktBuy.avgFillPrice).toBeCloseTo(101.25, 6);
+
+      usePaperStore.getState().resetAccount('live');
+      const mktSell = usePaperStore.getState().placeMarketOrder({
+        coin: 'BTC',
+        side: 'short',
+        sizeUsd: 404, // 4 coins: 1@101 + 2@100 + 1@98 = 399 / 4 = 99.75
+        leverage: 10,
+        maxLeverage: 40,
+        szDecimals: 4,
+        executionPrice: quote!.bestBid,
+        builderFeeBps: 0,
+        executableSize: quote!.bestBidSize,
+        quoteTimestamp: quote!.timestamp,
+        bookTimestamp: book!.timestamp,
+        oppositeBookLevels: book!.bids.map((l) => ({ price: l.price, size: l.size })),
+      });
+      expect(mktSell.ok).toBe(true);
+      expect(mktSell.avgFillPrice).toBeCloseTo(99.75, 6);
+    }
+  });
 });
