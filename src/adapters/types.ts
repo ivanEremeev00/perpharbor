@@ -11,7 +11,23 @@ export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
   '1d': 86400,
 };
 
+export const VENUES = { hyperliquid: 'Hyperliquid', lighter: 'Lighter' } as const;
+export type VenueId = keyof typeof VENUES;
+
+export interface InstrumentRules {
+  priceDecimals: number;
+  minBase: number;
+  minQuote: number;
+  maxOrderQuote: number;
+  makerFeeBps: number;
+  takerFeeBps: number;
+  maintenanceRate: number;
+}
+
 export interface MarketTicker {
+  marketId?: number;
+  quoteAsset?: string;
+  rules?: InstrumentRules;
   coin: string;
   /** Authoritative exchange mark price (drives liquidations & uPnL valuation) */
   markPrice: number;
@@ -25,7 +41,9 @@ export interface MarketTicker {
   bestAsk: number;
   prevDayPrice: number;
   change24hPct: number;
-  fundingRate: number; // hourly funding rate as decimal (e.g. 0.0000125 = 0.00125%)
+  fundingRate: number | null; // hourly funding rate as decimal (e.g. 0.0000125 = 0.00125%)
+  statsTimestamp?: number;
+  lastFunding?: { rate: number; timestamp: number };
   openInterestUsd: number;
   volume24hUsd: number;
   maxLeverage: number;
@@ -35,6 +53,8 @@ export interface MarketTicker {
 }
 
 export interface OrderBookLevel {
+  /** Matching-engine revision of the last change at this price, for delta feeds. */
+  revision?: number;
   price: number;
   size: number;
   total: number;
@@ -70,6 +90,8 @@ export interface TopQuote {
   askReceivedAt?: number;
   /** Feed source that produced this top quote ('bbo' takes precedence over 'l2' at equal timestamps) (P1) */
   source?: 'bbo' | 'l2';
+  bidRevision?: number;
+  askRevision?: number;
 }
 
 export interface TradeTick {
@@ -96,6 +118,7 @@ export type FeedMode = 'live' | 'demo';
 export type FeedConnectionStatus =
   | 'connecting'
   | 'live'
+  | 'stale'
   | 'reconnecting'
   | 'demo'
   | 'fallback_demo';
@@ -104,6 +127,7 @@ export interface FeedCallbacks {
   onStatus: (status: FeedConnectionStatus, reason?: string) => void;
   /** Fires when live WS quote stream goes silent past freshness threshold (P1-05) */
   onQuoteExpired?: (reason: string) => void;
+  onCandleError?: (reason: string | null) => void;
   onMarkets: (markets: Record<string, MarketTicker>, replace?: boolean) => void;
   /** Authoritative exchange mark prices (independent of active coin tab) */
   onMarkPrices: (marks: Record<string, number>) => void;

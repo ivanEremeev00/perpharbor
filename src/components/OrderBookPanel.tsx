@@ -101,6 +101,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
 
   const ladderRef = useRef<HTMLDivElement | null>(null);
 
+  const status = useMarketStore(s => s.status);
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const orderBook = useMarketStore((s) => s.orderBook);
   const topQuote = useMarketStore((s) => s.topQuote);
@@ -318,13 +319,13 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
             style={{ color: 'var(--text-muted)' }}
           >
             <span>Price</span>
-            <span className="text-right">Size ({quoteUsd ? 'USD' : activeCoin})</span>
+            <span className="text-right">Size ({quoteUsd ? (market?.quoteAsset ?? 'USD') : activeCoin})</span>
             <span className="text-right">Total</span>
           </div>
 
           {!orderBook || orderBook.coin !== activeCoin ? (
             <div className="flex flex-1 items-center justify-center text-xs" style={{ color: 'var(--text-muted)' }}>
-              Loading L2 book...
+              {status === 'stale' ? 'Depth expired · waiting for snapshot' : status === 'reconnecting' ? 'Reconnecting to order book…' : 'Loading L2 book…'}
             </div>
           ) : (
             <div
@@ -378,7 +379,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
                           }}
                         />
                         <span className="relative text-left font-medium" style={{ color: 'var(--short)' }}>
-                          {formatPrice(level.price, szDecimals)}
+                          {formatPrice(level.price, szDecimals, market?.rules?.priceDecimals)}
                         </span>
                         <span className="relative text-right" style={{ color: 'var(--text-primary)' }}>
                           {formatBookQty(level.size, level.price, szDecimals, compactQty, quoteUsd)}
@@ -402,10 +403,10 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
                 }}
               >
                 <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  {formatPrice(quoteMid, szDecimals)}
+                  {formatPrice(quoteMid, szDecimals, market?.rules?.priceDecimals)}
                 </span>
                 <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                  Spread {formatPrice(quoteSpread, szDecimals)} · {quoteSpreadPct.toFixed(3)}%
+                  Spread {formatPrice(quoteSpread, szDecimals, market?.rules?.priceDecimals)} · {quoteSpreadPct.toFixed(3)}%
                 </span>
               </div>
 
@@ -455,7 +456,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
                           }}
                         />
                         <span className="relative text-left font-medium" style={{ color: 'var(--long)' }}>
-                          {formatPrice(level.price, szDecimals)}
+                          {formatPrice(level.price, szDecimals, market?.rules?.priceDecimals)}
                         </span>
                         <span className="relative text-right" style={{ color: 'var(--text-primary)' }}>
                           {formatBookQty(level.size, level.price, szDecimals, compactQty, quoteUsd)}
@@ -488,7 +489,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
                 className="grid h-[22px] grid-cols-3 items-center px-2.5 font-mono-num text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
               >
                 <span className="font-medium" style={{ color: t.side === 'buy' ? 'var(--long)' : 'var(--short)' }}>
-                  {formatPrice(t.price, szDecimals)}
+                  {formatPrice(t.price, szDecimals, market?.rules?.priceDecimals)}
                 </span>
                 <span className="text-right" style={{ color: 'var(--text-primary)' }}>
                   {formatSize(t.size, t.price, szDecimals)}
@@ -533,7 +534,7 @@ export function OrderBookPanel({ onPricePicked }: OrderBookPanelProps) {
               <div className="flex justify-between gap-2">
                 <span className="font-sans" style={{ color: 'var(--text-muted)' }}>Avg Price</span>
                 <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  ${formatPrice(sweepStats.avgPrice, szDecimals)}
+                  ${formatPrice(sweepStats.avgPrice, szDecimals, market?.rules?.priceDecimals)}
                 </span>
               </div>
               <div className="flex justify-between gap-2">

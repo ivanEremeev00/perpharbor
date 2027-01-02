@@ -55,6 +55,7 @@ class MockWebSocket {
 
 describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
   beforeEach(() => {
+    usePaperStore.setState(usePaperStore.getInitialState(), true);
     useMarketStore.getState().stopFeed();
     usePaperStore.getState().resetAccount('live');
     usePaperStore.getState().resetAccount('demo');
@@ -949,7 +950,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     }
   });
 
-  it('falls back cleanly to Demo when live REST/WS fails (P1-01, P1-05)', async () => {
+  it('keeps the selected live source when REST/WS fails (P1-01, P1-05)', async () => {
     const statuses: string[] = [];
     const controller = new MarketFeedController({
       liveOptions: {
@@ -976,7 +977,8 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
 
     await new Promise((r) => setTimeout(r, 40));
     controller.stop();
-    expect(statuses).toContain('fallback_demo');
+    expect(statuses).toContain('reconnecting');
+    expect(statuses).not.toContain('fallback_demo');
   });
 
   it('preserves explicit BBO precedence identically for both L2-then-BBO and BBO-then-L2 arrival orders at equal timestamp T (P1)', () => {

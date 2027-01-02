@@ -1,3 +1,4 @@
+import type { InstrumentRules } from '../adapters/types';
 import { clampBuilderFeeBps } from '../config/brand.config';
 
 export type Side = 'long' | 'short';
@@ -30,7 +31,16 @@ export function isAtLeastMinNotionalUsd(notionalUsd: number): boolean {
   return toScaledNotional(notionalUsd) >= MIN_NOTIONAL_SCALE;
 }
 
+export function instrumentOrderError(rules: InstrumentRules | undefined, size: number, price: number): string | null {
+  if (!rules) return null;
+  if (size < rules.minBase) return `Minimum base size is ${rules.minBase}`;
+  if (size * price + 1e-9 < rules.minQuote) return `Minimum order value is ${rules.minQuote} USDC`;
+  if (size * price > rules.maxOrderQuote + 1e-9) return `Maximum order value is ${rules.maxOrderQuote} USDC`;
+  return null;
+}
+
 export interface OrderPreviewInput {
+  rules?: InstrumentRules;
   side: Side;
   orderType: OrderType;
   sizeUsd: number;
@@ -185,9 +195,9 @@ export function getExecutionTickSize(price: number, szDecimals?: number): number
 /**
  * Quantizes limit and trigger prices to a valid Hyperliquid 5-sig-fig execution tick (P2-02).
  */
-export function quantizePrice(price: number, szDecimals?: number): number {
+export function quantizePrice(price: number, szDecimals?: number, priceDecimals?: number): number {
   if (!isFinitePositive(price)) return 0;
-  const decimals = getExecutionPricePrecision(price, szDecimals);
+  const decimals = priceDecimals ?? getExecutionPricePrecision(price, szDecimals);
   const factor = Math.pow(10, decimals);
   return Math.round(price * factor) / factor;
 }
@@ -250,6 +260,7 @@ export function calcInitialMargin(notionalUsd: number, leverage: number): number
  *   liqPrice = (entryPrice - sideSign * (isolatedMargin / sizeCoins)) / (1 - l * sideSign)
  */
 export function calcIsolatedLiquidationPrice(params: {
+  maintenanceRate?: number;
   side: Side;
   entryPrice: number;
   sizeCoins: number;
@@ -266,7 +277,7 @@ export function calcIsolatedLiquidationPrice(params: {
     return 0;
   }
 
-  const l = calcMaintenanceMarginRate(maxLeverage);
+  const l = params.maintenanceRate ?? calcMaintenanceMarginRate(maxLeverage);
   const sideSign = side === 'long' ? 1 : -1;
   const denom = 1 - l * sideSign;
   if (!isFinitePositive(denom)) return 0;
@@ -489,7 +500,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const szDecimals = input.szDecimals ?? 4;
 
   const rawExec = isFinitePositive(input.executionPrice) ? input.executionPrice : 0;
-  const quantizedLimit = input.orderType === 'limit' ? quantizePrice(rawExec, szDecimals) : rawExec;
+  const quantizedLimit = input.orderType === 'limit' ? quantizePrice(rawExec, szDecimals, input.rules?.priceDecimals) : rawExec;
   const isMarketableLimit =
     input.orderType === 'limit' &&
     isLimitOrderMarketable(input.side, quantizedLimit, input.executableBid, input.executableAsk);
@@ -510,12 +521,13 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const sizeCoins = sweep?.sizeCoins ?? requestedCoins;
   const notionalUsd = sweep?.notionalUsd ?? sizeCoins * effectivePrice;
   const previewExecPrice = sweep && sizeCoins > 0 ? notionalUsd / sizeCoins : effectivePrice;
-  const meetsMinNotional = sweep?.meetsMinimum ?? isAtLeastMinNotionalUsd(notionalUsd);
+  const meetsMinNotional = (sweep?.meetsMinimum ?? isAtLeastMinNotionalUsd(notionalUsd)) &&
+    !instrumentOrderError(input.rules, requestedCoins, coinRefPrice);
 
   const exchangeBps =
     input.orderType === 'limit' && !isMarketableLimit
-      ? DEFAULT_EXCHANGE_MAKER_FEE_BPS
-      : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
+      ? (input.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS)
+      : (input.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS);
   const fees = calcFeeBreakdown(notionalUsd, exchangeBps, input.builderFeeBps);
   const available = isFiniteNonNegative(input.availableEquity) ? input.availableEquity : 0;
   const existing = input.existingPosition ?? null;
@@ -551,6 +563,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
       const estLiq =
         remainingCoins > 0
           ? calcIsolatedLiquidationPrice({
+              maintenanceRate: input.rules?.maintenanceRate,
               side: existing.side,
               entryPrice: existing.entryPrice,
               sizeCoins: remainingCoins,
@@ -579,6 +592,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
     const flipFees = calcFeeBreakdown(flipNotional, exchangeBps, input.builderFeeBps);
     const postCloseCash = available + settlement.returnedToCash;
     const estLiq = calcIsolatedLiquidationPrice({
+      maintenanceRate: input.rules?.maintenanceRate,
       side: input.side,
       entryPrice: previewExecPrice,
       sizeCoins: flipCoins,
@@ -614,6 +628,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const estLiquidationPrice =
     sizeCoins > 0 && previewExecPrice > 0
       ? calcIsolatedLiquidationPrice({
+          maintenanceRate: input.rules?.maintenanceRate,
           side: input.side,
           entryPrice: previewExecPrice,
           sizeCoins,
@@ -637,9 +652,9 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   };
 }
 
-export function formatPrice(price: number, szDecimals?: number): string {
+export function formatPrice(price: number, szDecimals?: number, priceDecimals?: number): string {
   if (!isFinitePositive(price)) return '—';
-  const digits = getPricePrecision(price, szDecimals);
+  const digits = priceDecimals ?? getPricePrecision(price, szDecimals);
   return price.toLocaleString('en-US', {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
@@ -650,7 +665,7 @@ export function formatSize(size: number, price = 100, szDecimals?: number): stri
   if (!Number.isFinite(size)) return '0';
   const digits =
     szDecimals !== undefined && Number.isFinite(szDecimals)
-      ? Math.min(Math.max(Math.floor(szDecimals), 0), 6)
+      ? Math.min(Math.max(Math.floor(szDecimals), 0), 8)
       : price >= 10_000
         ? 4
         : price >= 100

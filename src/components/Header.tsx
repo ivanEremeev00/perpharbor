@@ -1,3 +1,4 @@
+import { VENUES, type VenueId } from '../adapters/types';
 import { AlertTriangle, ArrowUpRight, Palette } from 'lucide-react';
 import { brandConfig, computeMonogram, sanitizeSingleLineText } from '../config/brand.config';
 import {
@@ -20,6 +21,8 @@ export function Header({ isDesktop }: HeaderProps) {
   const brandName = useBrandStore((s) => s.brandName);
   const setDrawerOpen = useBrandStore((s) => s.setDrawerOpen);
 
+  const venue = useMarketStore(s => s.venue);
+  const setVenue = useMarketStore(s => s.setVenue);
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const markets = useMarketStore((s) => s.markets);
   const feedMode = useMarketStore((s) => s.feedMode);
@@ -32,10 +35,14 @@ export function Header({ isDesktop }: HeaderProps) {
   const dismissStorageRecovered = usePaperStore((s) => s.dismissStorageRecovered);
 
   const market = markets[activeCoin];
+  const statsStale = market?.statsTimestamp !== undefined && Date.now() - market.statsTimestamp > 30_000;
   const markPrice = market?.markPrice ?? 0;
   const szDecimals = market?.szDecimals;
   const change24h = market?.change24hPct ?? 0;
-  const funding = market?.fundingRate ?? 0;
+  const funding = market?.fundingRate;
+  const fundingTitle = market?.lastFunding
+    ? `Last hourly funding ${formatFundingRate(market.lastFunding.rate)} at ${new Date(market.lastFunding.timestamp).toUTCString()}`
+    : undefined;
   const vol24h = market?.volume24hUsd ?? 0;
   const oi = market?.openInterestUsd ?? 0;
 
@@ -50,7 +57,15 @@ export function Header({ isDesktop }: HeaderProps) {
         : 'var(--warning)';
 
   const isPositiveChange = change24h >= 0;
-  const showOutageBanner = status === 'fallback_demo' || status === 'reconnecting';
+  const showOutageBanner = status === 'stale' || status === 'reconnecting';
+  const venueSelector = (
+    <select aria-label="Market venue" data-testid="venue-selector" value={venue}
+      onChange={event => setVenue(event.target.value as VenueId)}
+      className="h-7 rounded-md border px-1 text-[11px] font-medium"
+      style={{ backgroundColor: 'var(--bg-well)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}>
+      {Object.entries(VENUES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+    </select>
+  );
 
   return (
     <div
@@ -84,6 +99,7 @@ export function Header({ isDesktop }: HeaderProps) {
 
           <div className="h-4 w-px shrink-0" style={{ backgroundColor: 'var(--border-hairline)' }} />
 
+          {isDesktop && venueSelector}
           <CoinSelector />
 
           {/* Authoritative mark price + tinted 24h% pill (desktop/tablet inline) */}
@@ -93,7 +109,7 @@ export function Header({ isDesktop }: HeaderProps) {
               className="font-mono-num text-[15px] font-semibold tracking-tight"
               style={{ color: 'var(--text-primary)' }}
             >
-              {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals)}` : '—'}
+              {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals, market?.rules?.priceDecimals)}` : '—'}
             </span>
             <span
               className="font-mono-num rounded-md px-1.5 py-0.5 text-[11px] font-medium"
@@ -102,22 +118,24 @@ export function Header({ isDesktop }: HeaderProps) {
                 color: isPositiveChange ? 'var(--long)' : 'var(--short)',
               }}
             >
-              {formatPct(change24h)}
+              {market && Number.isFinite(change24h) ? formatPct(change24h) : '—'}
             </span>
           </div>
+
+          {statsStale && <span className="text-[10px]" style={{ color: 'var(--warning)' }}>Stats stale</span>}
 
           {/* Institutional micro-stats strip (wide screens) */}
           <div className="hidden items-center gap-3.5 pl-1 lg:flex">
             <div className="h-4 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
-            <div className="flex flex-col leading-tight">
+            <div className="flex flex-col leading-tight" title={fundingTitle}>
               <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                1h Funding
+                {venue === 'lighter' && feedMode === 'live' ? 'Est. 1h Funding' : '1h Funding'}
               </span>
               <span
                 className="font-mono-num text-[12px]"
-                style={{ color: funding >= 0 ? 'var(--long)' : 'var(--short)' }}
+                style={{ color: (funding ?? 0) >= 0 ? 'var(--long)' : 'var(--short)' }}
               >
-                {formatFundingRate(funding)}
+                {funding != null ? formatFundingRate(funding) : '—'}
               </span>
             </div>
             <div className="h-4 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
@@ -168,8 +186,7 @@ export function Header({ isDesktop }: HeaderProps) {
                   backgroundColor: feedMode === 'live' ? statusDotColor : 'var(--text-muted)',
                 }}
               />
-              <span className="hidden sm:inline">Live HL</span>
-              <span className="sm:hidden">Live</span>
+              <span>{feedMode === 'demo' || status === 'live' ? 'Live' : status === 'connecting' ? 'Connecting' : status === 'stale' ? 'Stale' : 'Offline'}</span>
             </button>
             <button
               type="button"
@@ -212,6 +229,13 @@ export function Header({ isDesktop }: HeaderProps) {
         </div>
       </header>
 
+      {!isDesktop && (
+        <div className="flex items-center gap-2 px-2.5 pb-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+          {venueSelector}
+          <span>{activeCoin}-PERP · {feedMode === 'demo' ? 'Simulated data' : 'Mainnet'}</span>
+        </div>
+      )}
+
       {/* Visible Feed Outage / Fallback Banner (P1-01) */}
       {showOutageBanner && (
         <div
@@ -227,11 +251,9 @@ export function Header({ isDesktop }: HeaderProps) {
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span>
               <strong>
-                {status === 'fallback_demo'
-                  ? 'Effective Source: Demo Feed (Fallback).'
-                  : 'Live HL Reconnecting.'}
+                {VENUES[venue]} {status === 'stale' ? 'depth stale.' : 'disconnected.'}
               </strong>{' '}
-              {statusReason ?? 'Live paper account is paused until fresh Hyperliquid data arrives.'}
+              {statusReason ?? 'Paper trading resumes with a fresh order book.'}
             </span>
           </div>
           <button
@@ -244,7 +266,7 @@ export function Header({ isDesktop }: HeaderProps) {
               color: 'var(--text-primary)',
             }}
           >
-            Retry Live HL
+            Retry
           </button>
         </div>
       )}
@@ -286,7 +308,7 @@ export function Header({ isDesktop }: HeaderProps) {
             className="font-mono-num text-xs font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals)}` : '—'}
+            {markPrice > 0 ? `$${formatPrice(markPrice, szDecimals, market?.rules?.priceDecimals)}` : '—'}
           </span>
           <span
             className="font-mono-num rounded px-1 py-0.5 text-[10px] font-medium"
@@ -295,14 +317,14 @@ export function Header({ isDesktop }: HeaderProps) {
               color: isPositiveChange ? 'var(--long)' : 'var(--short)',
             }}
           >
-            {formatPct(change24h)}
+            {market && Number.isFinite(change24h) ? formatPct(change24h) : '—'}
           </span>
         </div>
         <div className="flex items-center gap-3 font-mono-num text-[10px]">
           <span style={{ color: 'var(--text-muted)' }}>
-            Fund{' '}
-            <span style={{ color: funding >= 0 ? 'var(--long)' : 'var(--short)' }}>
-              {formatFundingRate(funding)}
+            {venue === 'lighter' && feedMode === 'live' ? 'Est. 1h' : 'Fund'}{' '}
+            <span style={{ color: (funding ?? 0) >= 0 ? 'var(--long)' : 'var(--short)' }}>
+              {funding != null ? formatFundingRate(funding) : '—'}
             </span>
           </span>
           <span style={{ color: 'var(--text-muted)' }}>

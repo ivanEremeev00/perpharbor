@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { FeedMode } from '../adapters/types';
+import type { FeedMode, InstrumentRules, MarketTicker, TopQuote, VenueId } from '../adapters/types';
 import { clampBuilderFeeBps } from '../config/brand.config';
 import {
   addSizeCoins,
@@ -12,6 +12,7 @@ import {
   DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD,
   formatPrice,
   isAtLeastMinNotionalUsd,
+  instrumentOrderError,
   isLimitOrderMarketable,
   planMarketSweep,
   quantizePrice,
@@ -26,6 +27,33 @@ import {
 export const STARTING_PAPER_EQUITY = 10_000;
 export const PAPER_STORAGE_KEY = 'perpharbor.paper.v2';
 const PAPER_SCHEMA_VERSION = 2;
+const LEGACY_BACKUP_KEY = 'perpharbor.paper.backup.v2';
+const unsavedAccounts = new Map<string, Record<FeedMode, PaperAccountLedger>>();
+
+interface PaperScope {
+  venue: VenueId;
+  coin: string;
+  storageKey: string;
+}
+
+// v2 held a shared balance with no market attribution. Split its free cash equally
+// across represented markets. Margin, fees, fills and consumed depth stay with their coin.
+function importLegacyMarket(ledger: PaperAccountLedger, coin: string): PaperAccountLedger {
+  const coins = new Set([
+    ...Object.keys(ledger.positions), ...ledger.openOrders.map(o => o.coin),
+    ...ledger.tradeHistory.map(f => f.coin), ...Object.keys(ledger.consumedQuotes).map(k => k.slice(0, k.lastIndexOf(':'))),
+  ]);
+  if (!coins.size) coins.add('BTC');
+  if (!coins.has(coin)) return makeEmptyLedger();
+  return {
+    cashBalance: ledger.cashBalance / coins.size,
+    positions: ledger.positions[coin] ? { [coin]: ledger.positions[coin] } : {},
+    openOrders: ledger.openOrders.filter(o => o.coin === coin),
+    tradeHistory: ledger.tradeHistory.filter(f => f.coin === coin),
+    consumedQuotes: Object.fromEntries(Object.entries(ledger.consumedQuotes).filter(([k]) => k === coin + ':ask' || k === coin + ':bid')),
+    orderSeq: ledger.orderSeq,
+  };
+}
 
 export interface PaperPosition {
   coin: string;
@@ -35,6 +63,7 @@ export interface PaperPosition {
   leverage: number;
   maxLeverage: number;
   szDecimals: number;
+  maintenanceRate?: number;
   /** Instrument single-tier notional cap persisted with the position for Reverse/add (null = uncapped) (P1-07/P2) */
   singleTierMaxNotionalUsd: number | null;
   margin: number;
@@ -95,6 +124,7 @@ export interface PaperFill {
 }
 
 export interface ConsumedQuoteEntry {
+  revisions?: Record<string, number>;
   timestamp: number;
   byPrice: Record<string, number>;
 }
@@ -110,6 +140,7 @@ export interface PaperAccountLedger {
 }
 
 export interface BookLiquidityLevel {
+  revision?: number;
   price: number;
   size: number;
 }
@@ -252,7 +283,9 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
         ? r.singleTierMaxNotionalUsd
         : DEFAULT_SINGLE_TIER_MAX_NOTIONAL_USD;
   const side = r.side as Side;
+  const maintenanceRate = isFiniteNonNegative(r.maintenanceRate) && r.maintenanceRate < 1 ? r.maintenanceRate : undefined;
   const liqPrice = calcIsolatedLiquidationPrice({
+    maintenanceRate,
     side,
     entryPrice: r.entryPrice,
     sizeCoins: r.sizeCoins,
@@ -276,6 +309,7 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
     singleTierMaxNotionalUsd,
     margin: r.margin,
     liqPrice,
+    maintenanceRate,
     tpPrice: tpValid ? rawTp : null,
     slPrice: slValid ? rawSl : null,
     pendingTpTriggered: Boolean(r.pendingTpTriggered) && tpValid,
@@ -460,7 +494,11 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
           }
         }
         if (entryHadBadPrice) recovered = true;
+        const revisions = e.revisions && typeof e.revisions === 'object'
+          ? Object.fromEntries(Object.entries(e.revisions).filter(([price, rev]) => Object.hasOwn(cleanByPrice, price) && Number.isSafeInteger(rev)))
+          : undefined;
         consumedQuotes[k] = {
+          ...(revisions ? { revisions } : {}),
           timestamp: e.timestamp,
           byPrice: cleanByPrice,
         };
@@ -495,7 +533,7 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
   };
 }
 
-export function loadPaperAccountsFromStorage(): {
+export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
   accounts: Record<FeedMode, PaperAccountLedger>;
   storageRecovered: boolean;
 } {
@@ -504,12 +542,25 @@ export function loadPaperAccountsFromStorage(): {
     demo: makeEmptyLedger(),
   };
 
+  const unsaved = unsavedAccounts.get(scope?.storageKey ?? PAPER_STORAGE_KEY);
+  if (unsaved) return { accounts: unsaved, storageRecovered: false };
   if (typeof window === 'undefined') {
     return { accounts: defaults, storageRecovered: false };
   }
 
   try {
-    const raw = window.localStorage.getItem(PAPER_STORAGE_KEY);
+    let raw = window.localStorage.getItem(scope?.storageKey ?? PAPER_STORAGE_KEY);
+    const legacy = !raw && scope?.venue === 'hyperliquid';
+    if (legacy) {
+      raw = window.localStorage.getItem(LEGACY_BACKUP_KEY);
+      if (raw === null) {
+        raw = window.localStorage.getItem(PAPER_STORAGE_KEY);
+        if (raw !== null) {
+          try { window.localStorage.setItem(LEGACY_BACKUP_KEY, raw); }
+          catch { /* the original v2 key is still available */ }
+        }
+      }
+    }
     if (!raw) {
       return { accounts: defaults, storageRecovered: false };
     }
@@ -528,8 +579,8 @@ export function loadPaperAccountsFromStorage(): {
 
     return {
       accounts: {
-        live: liveRes.ledger,
-        demo: demoRes.ledger,
+        live: legacy ? importLegacyMarket(liveRes.ledger, scope.coin) : liveRes.ledger,
+        demo: legacy ? importLegacyMarket(demoRes.ledger, scope.coin) : demoRes.ledger,
       },
       storageRecovered: liveRes.recovered || demoRes.recovered,
     };
@@ -538,16 +589,17 @@ export function loadPaperAccountsFromStorage(): {
   }
 }
 
-function savePaperAccounts(accounts: Record<FeedMode, PaperAccountLedger>): void {
+function savePaperAccounts(accounts: Record<FeedMode, PaperAccountLedger>, scope: PaperScope | null): void {
   if (typeof window === 'undefined') return;
   try {
     const envelope: PersistedPaperEnvelope = {
       version: PAPER_SCHEMA_VERSION,
       accounts,
     };
-    window.localStorage.setItem(PAPER_STORAGE_KEY, JSON.stringify(envelope));
+    window.localStorage.setItem(scope?.storageKey ?? PAPER_STORAGE_KEY, JSON.stringify(envelope));
+    unsavedAccounts.delete(scope?.storageKey ?? PAPER_STORAGE_KEY);
   } catch {
-    // ignore storage quota errors
+    unsavedAccounts.set(scope?.storageKey ?? PAPER_STORAGE_KEY, accounts);
   }
 }
 
@@ -568,6 +620,7 @@ function executeFillOnLedger(
     tpPrice: number | null;
     slPrice: number | null;
     prefundedAmount?: number;
+    rules?: InstrumentRules;
     explicitAction?: FillAction;
     /** Skip per-fill $1 minimum when aggregate multi-level order notional already passed >= $1 (P2-1) */
     skipMinNotionalCheck?: boolean;
@@ -644,9 +697,11 @@ function executeFillOnLedger(
       leverage,
       maxLeverage,
       szDecimals,
+      maintenanceRate: params.rules?.maintenanceRate,
       singleTierMaxNotionalUsd: storedTierCap,
       margin,
       liqPrice: calcIsolatedLiquidationPrice({
+        maintenanceRate: params.rules?.maintenanceRate,
         side,
         entryPrice: executionPrice,
         sizeCoins: quantizedCoins,
@@ -723,6 +778,7 @@ function executeFillOnLedger(
           ? storedTierCap
           : existing.singleTierMaxNotionalUsd,
       liqPrice: calcIsolatedLiquidationPrice({
+        maintenanceRate: params.rules?.maintenanceRate ?? existing?.maintenanceRate,
         side,
         entryPrice: weightedEntry,
         sizeCoins: totalSize,
@@ -774,6 +830,7 @@ function executeFillOnLedger(
         sizeCoins: remainingOldCoins,
         margin: remainingMargin,
         liqPrice: calcIsolatedLiquidationPrice({
+          maintenanceRate: params.rules?.maintenanceRate ?? existing?.maintenanceRate,
           side: existing.side,
           entryPrice: existing.entryPrice,
           sizeCoins: remainingOldCoins,
@@ -829,9 +886,11 @@ function executeFillOnLedger(
         leverage,
         maxLeverage,
         szDecimals,
+        maintenanceRate: params.rules?.maintenanceRate,
         singleTierMaxNotionalUsd: storedTierCap,
         margin: flipMargin,
         liqPrice: calcIsolatedLiquidationPrice({
+          maintenanceRate: params.rules?.maintenanceRate ?? existing?.maintenanceRate,
           side,
           entryPrice: executionPrice,
           sizeCoins: flipCoins,
@@ -949,6 +1008,10 @@ function closePositionOnLedger(
 }
 
 export interface PaperState {
+  scope: PaperScope | null;
+  instrument: MarketTicker | undefined;
+  bookTime: number;
+  selectMarket: (venue: VenueId, coin: string, feed: FeedMode, instrument?: MarketTicker) => void;
   activeFeed: FeedMode;
   liveExecutionPaused: boolean;
   storageRecovered: boolean;
@@ -1004,6 +1067,7 @@ export interface PaperState {
     builderFeeBps?: number,
     marketSingleTierCap?: number | null,
     quoteTimestamp?: number,
+    revisions?: Pick<TopQuote, 'bidRevision' | 'askRevision'>,
   ) => void;
   resetAccount: (feed?: FeedMode) => void;
   reloadFromStorage: () => void;
@@ -1139,6 +1203,7 @@ function getRemainingObservedLiquidity(
   price: number,
   reportedSize: number,
   szDecimals: number,
+  revision?: number,
 ): number {
   if (!Number.isFinite(reportedSize) || reportedSize <= 0) return 0;
   if (typeof snapshotTs !== 'number' || !Number.isFinite(snapshotTs) || snapshotTs <= 0) {
@@ -1151,7 +1216,10 @@ function getRemainingObservedLiquidity(
     return 0;
   }
   // Newer exchange timestamp resets liquidity for this side
-  if (snapshotTs > prior.timestamp) {
+  if (revision !== undefined && prior.revisions) {
+    // An unrelated book delta does not replenish this price.
+    if (revision !== prior.revisions[priceKey(price)]) return reportedSize;
+  } else if (snapshotTs > prior.timestamp) {
     return reportedSize;
   }
   // Equal timestamp: subtract already-consumed quantity at this exact price level (P1-14)
@@ -1170,9 +1238,9 @@ export function remainingMarketDepth(
   const quoteSide = depth.side === 'long' ? 'ask' : 'bid';
   return {
     effectiveQuoteTs,
-    levels: levels.map(({ price, size }) => ({
+    levels: levels.map(({ price, size, revision }) => ({
       price,
-      size: getRemainingObservedLiquidity(consumedQuotes, coin, quoteSide, effectiveQuoteTs, price, size, szDecimals),
+      size: getRemainingObservedLiquidity(consumedQuotes, coin, quoteSide, effectiveQuoteTs, price, size, szDecimals, revision),
     })).filter((level) => level.size > 0),
   };
 }
@@ -1185,6 +1253,7 @@ function withRecordedConsumedLiquidity(
   price: number,
   filledCoins: number,
   szDecimals: number,
+  revision?: number,
 ): Record<string, ConsumedQuoteEntry> {
   if (
     typeof snapshotTs !== 'number' ||
@@ -1205,20 +1274,25 @@ function withRecordedConsumedLiquidity(
 
   const pKey = priceKey(price);
   const baseByPrice: Record<string, number> =
-    prior && snapshotTs === prior.timestamp ? { ...prior.byPrice } : {};
-  const prevAtPrice = baseByPrice[pKey] ?? 0;
+    prior && (revision !== undefined || snapshotTs === prior.timestamp) ? { ...prior.byPrice } : {};
+  const revisions = revision === undefined ? undefined : { ...prior?.revisions, [pKey]: revision };
+  const sameLevel = revision === undefined || prior?.revisions?.[pKey] === revision;
+  const prevAtPrice = sameLevel ? (baseByPrice[pKey] ?? 0) : 0;
   baseByPrice[pKey] =
     prevAtPrice > 0 ? addSizeCoins(prevAtPrice, filledCoins, szDecimals) : filledCoins;
 
   const pKeys = Object.keys(baseByPrice);
   if (pKeys.length > 64) {
     const oldestPrice = pKeys[0];
-    if (oldestPrice) delete baseByPrice[oldestPrice];
+    if (oldestPrice) {
+      delete baseByPrice[oldestPrice];
+      if (revisions) delete revisions[oldestPrice];
+    }
   }
 
   const nextMap: Record<string, ConsumedQuoteEntry> = {
     ...consumedQuotes,
-    [key]: { timestamp: snapshotTs, byPrice: baseByPrice },
+    [key]: { timestamp: snapshotTs, byPrice: baseByPrice, ...(revisions ? { revisions } : {}) },
   };
   const keys = Object.keys(nextMap);
   if (keys.length > 100) {
@@ -1228,9 +1302,56 @@ function withRecordedConsumedLiquidity(
   return nextMap;
 }
 
+// A previously visited instrument can still display its ledger during a directory outage.
+// Only a live directory response supplies rules or enables execution.
+function paperScope(venue: VenueId, coin: string, feed: FeedMode, marketId?: number): PaperScope {
+  let id = encodeURIComponent(coin);
+  if (venue === 'lighter' && feed === 'live') {
+    const mapping = `perpharbor.market.lighter.id.${id}`;
+    id = marketId === undefined ? `pending-${id}` : String(marketId);
+    try {
+      if (marketId !== undefined) localStorage.setItem(mapping, id);
+      else {
+        const previous = localStorage.getItem(mapping);
+        if (previous !== null && /^\d+$/.test(previous)) id = previous;
+      }
+    } catch { /* the live market ID still scopes the in-memory account */ }
+  }
+  const suffix = venue === 'lighter' && feed === 'demo' ? '.demo' : '';
+  return { venue, coin, storageKey: `perpharbor.paper.v3.${venue}.${id}${suffix}` };
+}
+
+function executionBlocked(s: PaperState, feed: FeedMode, coin: string): boolean {
+  if (s.scope && (coin !== s.scope.coin || feed !== s.activeFeed)) return true;
+  return (feed === 'live' && s.liveExecutionPaused) || Boolean(s.scope && (
+    !s.bookTime || Date.now() - s.bookTime > QUOTE_EXCHANGE_FRESHNESS_MS ||
+    s.bookTime > Date.now() + 5000 || !s.instrument
+  ));
+}
+
 const bootData = loadPaperAccountsFromStorage();
 
 export const usePaperStore = create<PaperState>((set, get) => ({
+  scope: null,
+  instrument: undefined,
+  bookTime: 0,
+  selectMarket: (venue, coin, feed, instrument) => {
+    const previous = get();
+    if (previous.scope?.venue === venue && previous.scope.coin === coin && previous.activeFeed === feed &&
+        previous.instrument?.marketId === instrument?.marketId) {
+      if (previous.instrument !== instrument) set({ instrument });
+      return;
+    }
+    const scope = paperScope(venue, coin, feed, instrument?.marketId);
+    if (previous.scope?.storageKey === scope.storageKey && previous.activeFeed === feed) {
+      set({ scope, instrument });
+      return;
+    }
+    const loaded = loadPaperAccountsFromStorage(scope);
+    set({ scope, instrument, bookTime: 0, pendingLimitSelection: null, activeFeed: feed,
+      liveExecutionPaused: feed === 'live', storageRecovered: loaded.storageRecovered,
+      ...projectActive(feed, loaded.accounts) });
+  },
   activeFeed: 'live',
   liveExecutionPaused: false,
   storageRecovered: bootData.storageRecovered,
@@ -1274,19 +1395,22 @@ export const usePaperStore = create<PaperState>((set, get) => ({
   placeMarketOrder: (input) => {
     const s = get();
     const feed = input.feed ?? s.activeFeed;
-    if (feed === 'live' && s.liveExecutionPaused) {
-      return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
+    if (executionBlocked(s, feed, input.coin)) {
+      return { ok: false, error: 'Paper execution needs a fresh order book for the selected market' };
     }
 
-    const maxLeverage = isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40;
-    const szDecimals = isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4;
+    const maxLeverage = s.instrument?.maxLeverage ?? (isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40);
+    const szDecimals = s.instrument?.szDecimals ?? (isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4);
     const tp = sanitizeNullablePrice(input.tpPrice);
     const sl = sanitizeNullablePrice(input.slPrice);
-    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals) : null;
-    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
+    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals, s.instrument?.rules?.priceDecimals) : null;
+    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals, s.instrument?.rules?.priceDecimals) : null;
     const requestedCoins = isFinitePositive(input.executionPrice)
       ? quantizeSize(input.sizeUsd / input.executionPrice, szDecimals)
       : 0;
+
+    const rulesError = instrumentOrderError(s.instrument?.rules, requestedCoins, input.executionPrice);
+    if (rulesError) return { ok: false, error: rulesError };
 
     // Reconcile BBO quote vs L2 book snapshot (including equal-timestamp conflicts) (P1, P1-14)
     const { levels, effectiveQuoteTs } = remainingMarketDepth({
@@ -1342,6 +1466,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     for (const slice of plannedFills) {
       const { next, result } = executeFillOnLedger(working, {
+        rules: s.instrument?.rules,
         coin: input.coin,
         side: input.side,
         sizeCoins: slice.coins,
@@ -1351,7 +1476,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
         executionPrice: slice.price,
         orderType: 'market',
-        exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+        exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
         builderFeeBps: safeBuilderBps,
         // Attach the requested brackets once the final position entry is known.
         tpPrice: null,
@@ -1376,6 +1501,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           fill.price,
           fill.sizeCoins,
           szDecimals,
+          input.oppositeBookLevels?.find(level => level.price === fill.price)?.revision,
         ),
       };
       remainingCoins = subtractSizeCoins(remainingCoins, fill.sizeCoins, szDecimals);
@@ -1401,12 +1527,12 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const avgFillPrice = filledNotionalTotal / filledCoinsTotal;
     const isPartial = remainingCoins > 0;
     const message = isPartial
-      ? `Filled ${filledCoinsTotal} / ${requestedCoins} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals)}`
-      : `Filled ${input.side.toUpperCase()} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals)}`;
+      ? `Filled ${filledCoinsTotal} / ${requestedCoins} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals, s.instrument?.rules?.priceDecimals)}`
+      : `Filled ${input.side.toUpperCase()} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals, s.instrument?.rules?.priceDecimals)}`;
 
     const nextAccounts = { ...s.accounts, [feed]: working };
     set(projectActive(s.activeFeed, nextAccounts));
-    savePaperAccounts(nextAccounts);
+    savePaperAccounts(nextAccounts, s.scope);
     return {
       ok: true,
       message,
@@ -1420,28 +1546,30 @@ export const usePaperStore = create<PaperState>((set, get) => ({
   placeLimitOrder: (input) => {
     const s = get();
     const feed = input.feed ?? s.activeFeed;
-    if (feed === 'live' && s.liveExecutionPaused) {
-      return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
+    if (executionBlocked(s, feed, input.coin)) {
+      return { ok: false, error: 'Paper execution needs a fresh order book for the selected market' };
     }
 
-    const maxLeverage = isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40;
-    const szDecimals = isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4;
+    const maxLeverage = s.instrument?.maxLeverage ?? (isFinitePositive(input.maxLeverage) ? input.maxLeverage : 40);
+    const szDecimals = s.instrument?.szDecimals ?? (isFiniteNonNegative(input.szDecimals) ? Math.floor(input.szDecimals) : 4);
     const leverage = clampLeverage(input.leverage, maxLeverage);
-    const limitPrice = quantizePrice(input.limitPrice, szDecimals);
+    const limitPrice = quantizePrice(input.limitPrice, szDecimals, s.instrument?.rules?.priceDecimals);
     const builderFeeBps = clampBuilderFeeBps(input.builderFeeBps);
 
     if (!isFinitePositive(limitPrice)) {
       return { ok: false, error: 'Enter a valid limit price' };
     }
     const requestedCoins = quantizeSize(input.sizeUsd / limitPrice, szDecimals);
+    const rulesError = instrumentOrderError(s.instrument?.rules, requestedCoins, limitPrice);
+    if (rulesError) return { ok: false, error: rulesError };
     if (requestedCoins <= 0 || !isAtLeastMinNotionalUsd(requestedCoins * limitPrice)) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
 
     const tp = sanitizeNullablePrice(input.tpPrice);
     const sl = sanitizeNullablePrice(input.slPrice);
-    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals) : null;
-    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals) : null;
+    const quantizedTp = tp !== null ? quantizePrice(tp, szDecimals, s.instrument?.rules?.priceDecimals) : null;
+    const quantizedSl = sl !== null ? quantizePrice(sl, szDecimals, s.instrument?.rules?.priceDecimals) : null;
 
     // Detect whether this limit order is immediately marketable using unified helper (P1-14, P2-05)
     // AND re-validate quote observation/receipt freshness at submission time (P1-08):
@@ -1522,6 +1650,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
               lvl.price,
               lvl.size,
               szDecimals,
+              lvl.revision,
             ),
           }))
           .filter((lvl) => lvl.size > 0);
@@ -1550,6 +1679,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
       for (const slice of plannedFills) {
         const { next, result } = executeFillOnLedger(working, {
+          rules: s.instrument?.rules,
           coin: input.coin,
           side: input.side,
           sizeCoins: slice.coins,
@@ -1559,7 +1689,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           singleTierMaxNotionalUsd: input.singleTierMaxNotionalUsd,
           executionPrice: slice.price,
           orderType: 'market', // Marketable limit crosses the spread -> taker fee!
-          exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+          exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
           builderFeeBps,
           tpPrice: quantizedTp,
           slPrice: quantizedSl,
@@ -1581,6 +1711,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
             slice.price,
             slice.coins,
             szDecimals,
+            input.oppositeBookLevels?.find(level => level.price === slice.price)?.revision,
           ),
         };
         // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333) (P2-02)
@@ -1595,7 +1726,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         const residualUsd = remainingCoins * limitPrice;
         if (resBracket.valid && residualUsd <= tierCap + 1e-6) {
           const reservedMargin = calcInitialMargin(residualUsd, leverage);
-          const makerFees = calcFeeBreakdown(residualUsd, DEFAULT_EXCHANGE_MAKER_FEE_BPS, builderFeeBps);
+          const makerFees = calcFeeBreakdown(residualUsd, (s.instrument?.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS), builderFeeBps);
           const totalReserve = reservedMargin + makerFees.totalFee;
           if (totalReserve <= working.cashBalance + 1e-6) {
             const nextSeq = working.orderSeq + 1;
@@ -1611,7 +1742,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
               maxLeverage,
               szDecimals,
               singleTierMaxNotionalUsd: storedTierCap,
-              exchangeMakerFeeBps: DEFAULT_EXCHANGE_MAKER_FEE_BPS,
+              exchangeMakerFeeBps: (s.instrument?.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS),
               builderFeeBps,
               reservedMargin,
               reservedFee: makerFees.totalFee,
@@ -1636,7 +1767,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
       const nextAccounts = { ...s.accounts, [feed]: working };
       set(projectActive(s.activeFeed, nextAccounts));
-      savePaperAccounts(nextAccounts);
+      savePaperAccounts(nextAccounts, s.scope);
 
       // Derive message strictly from committed outcome (P1-14)
       let message = 'Marketable limit filled immediately at executable quote (taker)';
@@ -1665,7 +1796,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       };
     }
     const reservedMargin = calcInitialMargin(quantizedNotional, leverage);
-    const makerFees = calcFeeBreakdown(quantizedNotional, DEFAULT_EXCHANGE_MAKER_FEE_BPS, builderFeeBps);
+    const makerFees = calcFeeBreakdown(quantizedNotional, (s.instrument?.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS), builderFeeBps);
     const totalReserve = reservedMargin + makerFees.totalFee;
 
     if (totalReserve > working.cashBalance + 1e-6) {
@@ -1685,7 +1816,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       maxLeverage,
       szDecimals,
       singleTierMaxNotionalUsd: storedTierCap,
-      exchangeMakerFeeBps: DEFAULT_EXCHANGE_MAKER_FEE_BPS,
+      exchangeMakerFeeBps: (s.instrument?.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS),
       builderFeeBps,
       reservedMargin,
       reservedFee: makerFees.totalFee,
@@ -1703,7 +1834,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     const nextAccounts = { ...s.accounts, [feed]: nextLedger };
     set(projectActive(s.activeFeed, nextAccounts));
-    savePaperAccounts(nextAccounts);
+    savePaperAccounts(nextAccounts, s.scope);
     return { ok: true };
   },
 
@@ -1721,21 +1852,21 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     };
     const nextAccounts = { ...s.accounts, [feed]: nextLedger };
     set(projectActive(s.activeFeed, nextAccounts));
-    savePaperAccounts(nextAccounts);
+    savePaperAccounts(nextAccounts, s.scope);
   },
 
   closePosition: (coin, exitPrice, builderFeeBps, action = 'close', feedArg) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
-    if (feed === 'live' && s.liveExecutionPaused) {
-      return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
+    if (executionBlocked(s, feed, coin)) {
+      return { ok: false, error: 'Paper execution needs a fresh order book for the selected market' };
     }
 
     const ledger = s.accounts[feed];
     const { next, result } = closePositionOnLedger(ledger, {
       coin,
       exitPrice,
-      exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+      exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
       builderFeeBps: clampBuilderFeeBps(builderFeeBps),
       action,
     });
@@ -1743,7 +1874,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     if (result.ok) {
       const nextAccounts = { ...s.accounts, [feed]: next };
       set(projectActive(s.activeFeed, nextAccounts));
-      savePaperAccounts(nextAccounts);
+      savePaperAccounts(nextAccounts, s.scope);
     }
     return result;
   },
@@ -1751,8 +1882,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
   reversePosition: (coin, closePrice, openPrice, builderFeeBps, feedArg, marketSingleTierCap) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
-    if (feed === 'live' && s.liveExecutionPaused) {
-      return { ok: false, error: 'Live paper execution paused while Live HL feed is unavailable' };
+    if (executionBlocked(s, feed, coin)) {
+      return { ok: false, error: 'Paper execution needs a fresh order book for the selected market' };
     }
 
     const ledger = s.accounts[feed];
@@ -1762,6 +1893,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Waiting for executable market quote to reverse' };
     }
 
+    const rulesError = instrumentOrderError(s.instrument?.rules, pos.sizeCoins, openPrice);
+    if (rulesError) return { ok: false, error: rulesError };
     const safeBuilderBps = clampBuilderFeeBps(builderFeeBps);
     const oppositeSide: Side = pos.side === 'long' ? 'short' : 'long';
     const effectiveTierCap =
@@ -1772,13 +1905,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const leg1 = closePositionOnLedger(ledger, {
       coin,
       exitPrice: closePrice,
-      exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+      exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
       builderFeeBps: safeBuilderBps,
       action: 'close',
     });
     if (!leg1.result.ok) return leg1.result;
 
     const leg2 = executeFillOnLedger(leg1.next, {
+      rules: s.instrument?.rules,
       coin,
       side: oppositeSide,
       sizeCoins: pos.sizeCoins,
@@ -1788,7 +1922,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       singleTierMaxNotionalUsd: effectiveTierCap,
       executionPrice: openPrice,
       orderType: 'market',
-      exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+      exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
       builderFeeBps: safeBuilderBps,
       tpPrice: null,
       slPrice: null,
@@ -1807,13 +1941,13 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     const nextAccounts = { ...s.accounts, [feed]: leg2.next };
     set(projectActive(s.activeFeed, nextAccounts));
-    savePaperAccounts(nextAccounts);
+    savePaperAccounts(nextAccounts, s.scope);
     return { ok: true, message: `Reversed ${coin} to ${oppositeSide.toUpperCase()}` };
   },
 
   processMarkTick: (feed, coin, markPrice, builderFeeBps, execQuote) => {
     const s = get();
-    if (feed === 'live' && s.liveExecutionPaused) return;
+    if (executionBlocked(s, feed, coin)) return;
     if (!isFinitePositive(markPrice)) return;
 
     const ledger = s.accounts[feed];
@@ -1841,14 +1975,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       const { next, result } = closePositionOnLedger(ledger, {
         coin,
         exitPrice: liqFillPrice,
-        exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+        exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
         builderFeeBps: safeBuilderBps,
         action: 'liquidation',
       });
       if (result.ok) {
         const nextAccounts = { ...get().accounts, [feed]: next };
         set(projectActive(get().activeFeed, nextAccounts));
-        savePaperAccounts(nextAccounts);
+        savePaperAccounts(nextAccounts, s.scope);
       }
       return;
     }
@@ -1864,14 +1998,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         const { next, result } = closePositionOnLedger(ledger, {
           coin,
           exitPrice: slFillPrice,
-          exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+          exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
           builderFeeBps: safeBuilderBps,
           action: 'sl',
         });
         if (result.ok) {
           const nextAccounts = { ...get().accounts, [feed]: next };
           set(projectActive(get().activeFeed, nextAccounts));
-          savePaperAccounts(nextAccounts);
+          savePaperAccounts(nextAccounts, s.scope);
         }
         return;
       }
@@ -1897,14 +2031,14 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           const { next, result } = closePositionOnLedger(ledger, {
             coin,
             exitPrice: observedExitQuote,
-            exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+            exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
             builderFeeBps: safeBuilderBps,
             action: 'tp',
           });
           if (result.ok) {
             const nextAccounts = { ...get().accounts, [feed]: next };
             set(projectActive(get().activeFeed, nextAccounts));
-            savePaperAccounts(nextAccounts);
+            savePaperAccounts(nextAccounts, s.scope);
           }
         } else if (!pos.pendingTpTriggered) {
           const updatedPos: PaperPosition = { ...pos, pendingTpTriggered: true };
@@ -1914,7 +2048,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           };
           const nextAccounts = { ...get().accounts, [feed]: nextLedger };
           set(projectActive(get().activeFeed, nextAccounts));
-          savePaperAccounts(nextAccounts);
+          savePaperAccounts(nextAccounts, s.scope);
         }
       }
     }
@@ -1930,9 +2064,10 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     builderFeeBps = 0,
     marketSingleTierCap,
     quoteTimestamp,
+    revisions,
   ) => {
     const s = get();
-    if (feed === 'live' && s.liveExecutionPaused) return;
+    if (executionBlocked(s, feed, coin)) return;
     if (!isFinitePositive(bestBid) && !isFinitePositive(bestAsk)) return;
     // Reject delayed quotes whose exchange observation timestamp exceeds QUOTE_FRESHNESS_MS (P1-08)
     if (!isQuoteTimestampFreshForExecution(quoteTimestamp)) return;
@@ -1951,7 +2086,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         const { next, result } = closePositionOnLedger(working, {
           coin,
           exitPrice: exitPx,
-          exchangeFeeBps: DEFAULT_EXCHANGE_TAKER_FEE_BPS,
+          exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
           builderFeeBps: clampBuilderFeeBps(builderFeeBps),
           action: 'tp',
         });
@@ -1975,7 +2110,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       if (mutated) {
         const nextAccounts = { ...get().accounts, [feed]: working };
         set(projectActive(get().activeFeed, nextAccounts));
-        savePaperAccounts(nextAccounts);
+        savePaperAccounts(nextAccounts, s.scope);
       }
       return;
     }
@@ -1986,11 +2121,11 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const bidDec = matchingShorts[0]?.szDecimals ?? 4;
     let remainingAskLiquidity =
       typeof askSize === 'number'
-        ? getRemainingObservedLiquidity(working.consumedQuotes, coin, 'ask', quoteTimestamp, bestAsk, askSize, askDec)
+        ? getRemainingObservedLiquidity(working.consumedQuotes, coin, 'ask', quoteTimestamp, bestAsk, askSize, askDec, revisions?.askRevision)
         : Infinity;
     let remainingBidLiquidity =
       typeof bidSize === 'number'
-        ? getRemainingObservedLiquidity(working.consumedQuotes, coin, 'bid', quoteTimestamp, bestBid, bidSize, bidDec)
+        ? getRemainingObservedLiquidity(working.consumedQuotes, coin, 'bid', quoteTimestamp, bestBid, bidSize, bidDec, revisions?.bidRevision)
         : Infinity;
 
     const updatedOrdersById = new Map<string, PaperLimitOrder | null>();
@@ -2021,6 +2156,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
         // Fill at limitPrice using the order's SNAPSHOTTED maker + builder fee terms (P2-08)
         const { next, result } = executeFillOnLedger(working, {
+          rules: s.instrument?.rules,
           coin: order.coin,
           side: order.side,
           sizeCoins: fillCoins,
@@ -2052,6 +2188,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
                 bestAsk,
                 fillCoins,
                 order.szDecimals,
+                revisions?.askRevision,
               ),
             };
           } else if (!isLongSide && remainingBidLiquidity !== Infinity) {
@@ -2066,6 +2203,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
                 bestBid,
                 fillCoins,
                 order.szDecimals,
+                revisions?.bidRevision,
               ),
             };
           }
@@ -2119,7 +2257,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     working = { ...working, openOrders: finalOrders };
     const nextAccounts = { ...get().accounts, [feed]: working };
     set(projectActive(get().activeFeed, nextAccounts));
-    savePaperAccounts(nextAccounts);
+    savePaperAccounts(nextAccounts, s.scope);
   },
 
   resetAccount: (feedArg) => {
@@ -2127,11 +2265,11 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     const feed = feedArg ?? s.activeFeed;
     const nextAccounts = { ...s.accounts, [feed]: makeEmptyLedger() };
     set(projectActive(s.activeFeed, nextAccounts));
-    savePaperAccounts(nextAccounts);
+    savePaperAccounts(nextAccounts, s.scope);
   },
 
   reloadFromStorage: () => {
-    const loaded = loadPaperAccountsFromStorage();
+    const loaded = loadPaperAccountsFromStorage(get().scope);
     const activeFeed = get().activeFeed;
     set({
       storageRecovered: loaded.storageRecovered,

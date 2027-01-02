@@ -4,6 +4,8 @@
 
 A clean-room, production-grade, MIT-licensed starter kit for launching branded **Hyperliquid** and perpetual DEX trading frontends. Zero paid charting licenses, zero custodial backend required, live WebSocket market data out of the box, and instant white-label re-branding.
 
+Select **Hyperliquid** or **Lighter** in the terminal header. **Live** reads the selected mainnet from the browser. **Demo** starts a local synthetic feed. All orders and balances belong to the local Paper simulator.
+
 ## Highlights
 
 - **Permissive Runtime OSS Stack:** All bundled browser runtime dependencies (`react`, `react-dom`, `scheduler`, `zustand`, `lightweight-charts`, `fancy-canvas`, `dockview`, `dockview-core`, `dockview-react`, `lucide-react`) are licensed under **MIT, Apache-2.0, or ISC**. Third-party copyright, license, and TradingView attribution notices are shipped in [`public/THIRD_PARTY_NOTICES.txt`](public/THIRD_PARTY_NOTICES.txt) (emitted to `dist/THIRD_PARTY_NOTICES.txt` and linked in the UI).
@@ -12,9 +14,13 @@ A clean-room, production-grade, MIT-licensed starter kit for launching branded *
 - **Live `Try Your Brand` Panel:** Let prospective buyers or stakeholders test their own exchange name, switch between 4 institutional themes (**Obsidian Amber**, **Hyper Emerald**, **Editorial Light**, **Cobalt Pro**), tune accent colors & Builder Fee bps (`0–10 bps`) live, and copy a valid, compiler-checked `brand.config.ts` snippet in 1 click.
 - **Pluggable Exchange Feed Adapter (`src/adapters/`):**
   - `HyperliquidPublicAdapter` connects directly from the browser to Hyperliquid mainnet REST (`metaAndAssetCtxs`, `candleSnapshot`) and WebSocket (`allMids`, `l2Book`, `bbo`, `trades`, `candle`, `activeAssetCtx`) with session/symbol/interval-scoped cancellation, bounded request timeouts, idempotent reconnect backoff, authoritative L2 depth (separate BBO top quote), and reconnect candle backfill.
+  - `LighterPublicAdapter` discovers active linear perpetuals with `orderBookDetails`, loads up to 480 historical trade candles, and subscribes to `order_book`, `trade`, `market_stats` and `candle` for the native market ID. The adapter verifies the nonce chain, removes zero-size levels and requests a new snapshot on gaps. The chart merges REST history with streaming OHLCV, including the two bars sent at rollover. [Lighter WebSocket reference](https://docs.lighter.xyz/api/websocket) · [Candles](https://docs.lighter.xyz/api/candlesticks/candles)
+  - Lighter prices use the market tick, sizes use base lots, volume and open interest use the published quote-value fields. The header displays estimated hourly funding. Its desktop tooltip includes the most recent settled hourly rate when available. [Market details](https://docs.lighter.xyz/api/orders/orderbookdetails) · [Funding](https://docs.lighter.xyz/trading/funding)
   - `SimulatedFeedAdapter` powers offline/demo mode with 120ms orderbook depth ticks, live trade tape, and multi-timeframe OHLCV candles.
 - **Isolated Paper Execution Engine (`src/engine/`):**
-  - Separate persisted `$10,000` paper accounts per feed source (`Live HL` vs `Demo`) — switching feeds or experiencing a live outage never liquidates or settles Live paper positions at Demo prices.
+  - New Paper accounts start with $10,000 per venue, market and feed mode. Choosing a different market switches the ledger along with its balance, positions, resting orders, fills and consumed depth. The selected market advances while the terminal is open with fresh depth. A disconnect, broken sequence or book older than 30 seconds pauses fills until a valid book arrives. Demo is selected explicitly.
+  - Existing Hyperliquid v2 accounts are imported on first access. The original and a byte-for-byte backup remain in browser storage. Positions, reservations, fills and consumed quotes follow their symbols. Because v2 recorded a single free-cash balance, it is divided equally among the markets represented in that ledger. A ledger with no market records assigns its balance to BTC. Layout and branding use their existing storage keys.
+  - Lighter Paper uses the public base/quote minima, maximum order value, lot, tick, leverage, maintenance margin and published maker/taker fees. Funding is informational. Paper estimates isolated settlement and does not model queue priority at the venue or credit/debit funding.
   - Hyperliquid single-tier isolated liquidation math (`mmr = 1 / (2 * maxLeverage)` with side-specific denominator), Hyperliquid Tier-0 fee schedule (`4.5 bps` taker / `1.5 bps` maker + optional `0–10 bps` builder fee), strict side/entry TP/SL bracket validation with gap-through fill pricing, marketable-limit immediate taker execution, FIFO price-time priority for resting limits with snapshotted fee terms, atomic preflighted Reverse, and unified isolated close settlement.
 - **Full Institutional Trade Screen:**
   - Desktop (`>= 900px`): Drag a panel tab or its header to dock it. Chart stays visible. The **Layout** menu switches between Standard, Left Ticket, and Focus Chart, locks the workspace, or resets the selected preset. The layout is saved locally.
@@ -35,6 +41,17 @@ npm test            # Vitest unit & regression test suite
 npm run build       # Production bundle + dist/THIRD_PARTY_NOTICES.txt
 npm run preview     # Serve dist/ locally
 ```
+
+### Browser verification
+
+With the production preview running, point `CHROMIUM_PATH` at a Chromium executable or install the matching browser with `npx playwright-core install chromium`. The two independent scenarios run in fresh browser profiles and require public mainnet access.
+
+```bash
+npm run test:browser -- live
+npm run test:browser -- switch
+```
+
+Set `TERMINAL_URL` if the preview uses another address. The default is `http://127.0.0.1:4173`.
 
 ## White-Label Customization
 
@@ -58,7 +75,7 @@ export const brandConfig: BrandConfig = {
 
 ## Swapping Exchange Adapters
 
-Implement the `MarketFeedAdapter` interface in [`src/adapters/types.ts`](src/adapters/types.ts):
+Register a venue label in `VENUES`, add its factory to `MarketFeedController`, and implement the `MarketFeedAdapter` interface in [`src/adapters/types.ts`](src/adapters/types.ts):
 
 ```ts
 export interface MarketFeedAdapter {

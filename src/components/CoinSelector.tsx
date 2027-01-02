@@ -37,26 +37,6 @@ export function CoinSelector() {
     const pinnedSet = new Set<string>(brandConfig.defaultMarkets);
     const list = Object.values(markets);
 
-    if (list.length === 0) {
-      for (const coin of brandConfig.defaultMarkets) {
-        list.push({
-          coin,
-          markPrice: 0,
-          midPrice: 0,
-          lastPrice: 0,
-          bestBid: 0,
-          bestAsk: 0,
-          prevDayPrice: 0,
-          change24hPct: 0,
-          fundingRate: 0,
-          openInterestUsd: 0,
-          volume24hUsd: 0,
-          maxLeverage: 20,
-          szDecimals: 2,
-        });
-      }
-    }
-
     const q = query.trim().toUpperCase();
     const filtered = q ? list.filter((m) => m.coin.toUpperCase().includes(q)) : list;
 
@@ -168,7 +148,7 @@ export function CoinSelector() {
                     </span>
                   </span>
                   <span className="font-mono-num text-right" style={{ color: 'var(--text-primary)' }}>
-                    {m.markPrice > 0 ? formatPrice(m.markPrice, m.szDecimals) : '—'}
+                    {m.markPrice > 0 ? formatPrice(m.markPrice, m.szDecimals, m.rules?.priceDecimals) : '—'}
                   </span>
                   <span
                     className="font-mono-num text-right"

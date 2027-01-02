@@ -1,3 +1,4 @@
+import { VENUES } from '../adapters/types';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import { brandConfig } from '../config/brand.config';
@@ -10,6 +11,7 @@ import {
   formatUsd,
   isLimitOrderMarketable,
   quantizePrice,
+  instrumentOrderError,
   quantizeSize,
   solveMaxAffordableOrder,
   validateBracketPrices,
@@ -19,13 +21,12 @@ import {
 import { remainingMarketDepth, usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
-import type { MarketTicker, OrderBookSnapshot, TopQuote } from '../adapters';
+import type { OrderBookSnapshot, TopQuote } from '../adapters';
 
 function resolveFreshExecutableQuotes(
   coin: string,
   topQuote: TopQuote | null,
   orderBook: OrderBookSnapshot | null,
-  market: MarketTicker | undefined,
   nowMs: number,
 ) {
   const activeTopQuote = topQuote && topQuote.coin === coin ? topQuote : null;
@@ -62,9 +63,7 @@ function resolveFreshExecutableQuotes(
       ? bookExchFresh
         ? (activeBook.asks[0]?.price ?? 0)
         : 0
-      : market && market.bestAsk > 0
-        ? market.bestAsk
-        : 0;
+      : 0;
 
   const bestBid = useTopQuote
     ? topExchFresh && topBidRecvFresh && activeTopQuote.bestBid > 0
@@ -74,9 +73,7 @@ function resolveFreshExecutableQuotes(
       ? bookExchFresh
         ? (activeBook.bids[0]?.price ?? 0)
         : 0
-      : market && market.bestBid > 0
-        ? market.bestBid
-        : 0;
+      : 0;
 
   const bestAskSize = useTopQuote
     ? bestAsk > 0
@@ -138,12 +135,13 @@ interface OrderTicketPanelProps {
 }
 
 export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketPanelProps = {}) {
+  const venue = useMarketStore(s => s.venue);
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const markets = useMarketStore((s) => s.markets);
   const orderBook = useMarketStore((s) => s.orderBook);
   const topQuote = useMarketStore((s) => s.topQuote);
   const quotesByCoin = useMarketStore((s) => s.quotesByCoin);
-  const builderFeeBps = useBrandStore((s) => s.builderFeeBps);
+  const builderFeeBps = useBrandStore(s => venue === 'lighter' ? 0 : s.builderFeeBps);
 
   const activeFeed = usePaperStore((s) => s.activeFeed);
   const liveExecutionPaused = usePaperStore((s) => s.liveExecutionPaused);
@@ -169,7 +167,8 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const [slInput, setSlInput] = useState<string>('');
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
-  const prevCoinRef = useRef<string>(activeCoin);
+  const selection = `${venue}:${activeFeed}:${activeCoin}`;
+  const prevCoinRef = useRef(selection);
 
   // Sync side when mobile sticky Long/Short bar triggers a trade handoff
   useEffect(() => {
@@ -190,7 +189,6 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     activeCoin,
     effectiveTopQuote,
     orderBook,
-    market,
     Date.now(),
   );
   const {
@@ -215,15 +213,15 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
 
   // Clear coin-specific fields ONLY on genuine coin change (never on initial remount on mobile!) (P2-03)
   useEffect(() => {
-    if (prevCoinRef.current !== activeCoin) {
-      prevCoinRef.current = activeCoin;
+    if (prevCoinRef.current !== selection) {
+      prevCoinRef.current = selection;
       setLimitPriceInput('');
       setTpInput('');
       setSlInput('');
       setActivePct(null);
       setFeedback(null);
     }
-  }, [activeCoin]);
+  }, [selection]);
 
   // Consume symbol-scoped click-to-limit selection once (works across Desktop & Mobile tab transitions) (P2-03)
   useEffect(() => {
@@ -300,6 +298,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const preview = useMemo(
     () =>
       calcOrderPreview({
+        rules: market?.rules,
         side,
         orderType,
         sizeUsd,
@@ -316,6 +315,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         existingPosition: activePosition,
       }),
     [
+      market?.rules,
       side,
       orderType,
       sizeUsd,
@@ -371,13 +371,13 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     }
     if (executionPrice <= 0) return;
 
-    const quantizedLimit = orderType === 'limit' ? quantizePrice(executionPrice, szDecimals) : executionPrice;
+    const quantizedLimit = orderType === 'limit' ? quantizePrice(executionPrice, szDecimals, market?.rules?.priceDecimals) : executionPrice;
     const crossingLimit =
       orderType === 'limit' && isLimitOrderMarketable(side, quantizedLimit, bestBid, bestAsk);
     const exchangeFeeBps =
       orderType === 'limit' && !crossingLimit
-        ? DEFAULT_EXCHANGE_MAKER_FEE_BPS
-        : DEFAULT_EXCHANGE_TAKER_FEE_BPS;
+        ? (market?.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS)
+        : (market?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS);
     const effectiveExecPrice = crossingLimit ? marketExecPrice : quantizedLimit;
 
     // If reducing an existing opposite-side position with low cash, convert target coins
@@ -394,7 +394,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       if (sizeUnit === 'usd') {
         setSizeInput((Math.floor(reduceUsd * 1e6) / 1e6).toString());
       } else {
-        setSizeInput(reduceCoins.toFixed(Math.min(6, szDecimals)));
+        setSizeInput(reduceCoins.toFixed(Math.min(8, szDecimals)));
       }
       return;
     }
@@ -406,7 +406,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       exchangeFeeBps,
       builderFeeBps,
       szDecimals,
-      maxNotionalCapUsd: singleTierMaxNotionalUsd,
+      maxNotionalCapUsd: market?.rules?.maxOrderQuote ?? singleTierMaxNotionalUsd,
     });
 
     const targetCoins = (maxOrder.sizeCoins * pct) / 100;
@@ -415,7 +415,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     if (sizeUnit === 'usd') {
       setSizeInput(targetUsd >= 1 ? (Math.floor(targetUsd * 1e6) / 1e6).toString() : '0');
     } else {
-      setSizeInput(targetCoins > 0 ? targetCoins.toFixed(Math.min(6, szDecimals)) : '0');
+      setSizeInput(targetCoins > 0 ? targetCoins.toFixed(Math.min(8, szDecimals)) : '0');
     }
   };
 
@@ -433,7 +433,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     if (isPaused) {
       setFeedback({
         kind: 'err',
-        text: 'Live paper execution paused while Live HL feed is unavailable',
+        text: 'Paper trading is waiting for fresh depth',
       });
       return;
     }
@@ -454,7 +454,6 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       activeCoin,
       liveTopQuote,
       liveMarketState.orderBook,
-      liveMarketState.markets[activeCoin],
       submitNowMs,
     );
     const submitMarketExecPrice = side === 'long' ? liveQuotes.bestAsk : liveQuotes.bestBid;
@@ -498,7 +497,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
           kind: 'ok',
           text:
             res.message ??
-            `Filled ${side.toUpperCase()} ${activeCoin} @ $${formatPrice(res.avgFillPrice ?? submitMarketExecPrice, szDecimals)}`,
+            `Filled ${side.toUpperCase()} ${activeCoin} @ $${formatPrice(res.avgFillPrice ?? submitMarketExecPrice, szDecimals, market?.rules?.priceDecimals)}`,
         });
       }
       return;
@@ -532,10 +531,14 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     } else {
       setFeedback({
         kind: 'ok',
-        text: res.message ?? `Placed ${side.toUpperCase()} limit @ $${formatPrice(limPx, szDecimals)}`,
+        text: res.message ?? `Placed ${side.toUpperCase()} limit @ $${formatPrice(limPx, szDecimals, market?.rules?.priceDecimals)}`,
       });
     }
   };
+
+  if (venue === 'lighter' && activeFeed === 'live' && !market?.rules) {
+    return <p role="status" className="p-3 text-xs" style={{ color: 'var(--text-muted)' }}>Waiting for Lighter market details</p>;
+  }
 
   return (
     <div
@@ -557,10 +560,11 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
             <div className="flex min-w-0 items-center gap-2">
               <span
                 data-testid="paper-account-source"
+                title="This local Paper account advances while this venue and market have fresh depth in the open terminal."
                 className="truncate text-[10px] font-medium uppercase tracking-wider"
                 style={{ color: 'var(--text-muted)' }}
               >
-                {activeFeed === 'live' ? 'Live HL Paper' : 'Demo Paper'}
+                {activeFeed === 'live' ? `${VENUES[venue]} Paper` : 'Demo Paper'}
               </span>
               <span
                 data-testid="paper-total-equity"
@@ -707,7 +711,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
                   className="block text-[10px] font-medium"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  Notional (USD)
+                  Notional ({market?.quoteAsset ?? 'USD'})
                 </label>
                 <input
                   id="order-size-input"
@@ -972,6 +976,16 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
             </div>
           )}
 
+          {market?.rules && (
+            <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              Tick {10 ** -market.rules.priceDecimals} · Lot {10 ** -szDecimals} {activeCoin} · Min {market.rules.minBase} {activeCoin} / {market.rules.minQuote} USDC · Max {market.rules.maxOrderQuote.toLocaleString('en-US')} USDC
+            </p>
+          )}
+          {market?.rules && sizeUsd > 0 && executionPrice > 0 && (
+            <p className="text-[11px]" style={{ color: 'var(--warning)' }}>
+              {instrumentOrderError(market.rules, quantizeSize(sizeUsd / executionPrice, szDecimals), executionPrice)}
+            </p>
+          )}
           {preview.exceedsSingleTierLimit && (
             <div
               data-testid="tier-limit-error"
@@ -1004,7 +1018,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
                 {orderType === 'limit' ? 'Limit Price' : side === 'long' ? 'Exec. Ask' : 'Exec. Bid'}
               </span>
               <span className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
-                {preview.entryPrice > 0 ? `$${formatPrice(preview.entryPrice, szDecimals)}` : '—'}
+                {preview.entryPrice > 0 ? `$${formatPrice(preview.entryPrice, szDecimals, market?.rules?.priceDecimals)}` : '—'}
               </span>
             </div>
             <div className="flex justify-between">
@@ -1019,7 +1033,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
               <span style={{ color: 'var(--text-muted)' }}>Est. Liquidation</span>
               <span className="font-mono-num" style={{ color: 'var(--warning)' }}>
                 {preview.estLiquidationPrice > 0
-                  ? `$${formatPrice(preview.estLiquidationPrice, szDecimals)}`
+                  ? `$${formatPrice(preview.estLiquidationPrice, szDecimals, market?.rules?.priceDecimals)}`
                   : '—'}
               </span>
             </div>
@@ -1063,7 +1077,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
             }}
           >
             {isPaused
-              ? 'Live Paper Paused (Outage)'
+              ? 'Waiting for Fresh Depth'
               : missingExecutableSide
                 ? `Waiting for ${side === 'long' ? 'Ask' : 'Bid'} Quote...`
                 : preview.isReducingOnly

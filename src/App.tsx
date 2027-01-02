@@ -24,7 +24,7 @@ export function App() {
   useEffect(() => {
     const startFeed = useMarketStore.getState().startFeed;
     const stopFeed = useMarketStore.getState().stopFeed;
-    startFeed('live');
+    startFeed();
     return () => {
       stopFeed();
     };

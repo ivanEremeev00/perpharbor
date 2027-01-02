@@ -1,3 +1,4 @@
+import { VENUES } from '../adapters/types';
 import { useMemo, useState } from 'react';
 import { History, Layers, ListOrdered } from 'lucide-react';
 import {
@@ -24,12 +25,13 @@ export function BottomDockPanel() {
   const [currentMarketOnly, setCurrentMarketOnly] = useState<boolean>(false);
   const [actionFeedback, setActionFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const venue = useMarketStore(s => s.venue);
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const markets = useMarketStore((s) => s.markets);
   const topQuote = useMarketStore((s) => s.topQuote);
   const quotesByCoin = useMarketStore((s) => s.quotesByCoin);
   const setActiveCoin = useMarketStore((s) => s.setActiveCoin);
-  const builderFeeBps = useBrandStore((s) => s.builderFeeBps);
+  const builderFeeBps = useBrandStore(s => venue === 'lighter' ? 0 : s.builderFeeBps);
 
   const activeFeed = usePaperStore((s) => s.activeFeed);
   const liveExecutionPaused = usePaperStore((s) => s.liveExecutionPaused);
@@ -231,7 +233,7 @@ export function BottomDockPanel() {
                   No open positions{currentMarketOnly ? ` on ${activeCoin}` : ''}
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  Place a paper Long or Short on {activeFeed === 'live' ? 'Live HL' : 'Demo'} — zero wallet needed
+                  Place a paper Long or Short on {activeFeed === 'live' ? VENUES[venue] : 'Demo'} — zero wallet needed
                 </div>
               </div>
             ) : (
@@ -306,13 +308,13 @@ export function BottomDockPanel() {
                           </div>
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
-                          ${formatPrice(pos.entryPrice, pos.szDecimals)}
+                          ${formatPrice(pos.entryPrice, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
-                          ${formatPrice(mark, pos.szDecimals)}
+                          ${formatPrice(mark, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--warning)' }}>
-                          ${formatPrice(pos.liqPrice, pos.szDecimals)}
+                          ${formatPrice(pos.liqPrice, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                         </td>
                         <td
                           data-testid={`position-pnl-${pos.coin}`}
@@ -327,13 +329,13 @@ export function BottomDockPanel() {
                             <div className="flex flex-col gap-0.5">
                               {pos.tpPrice && (
                                 <span style={{ color: 'var(--long)' }}>
-                                  TP ${formatPrice(pos.tpPrice, pos.szDecimals)}
+                                  TP ${formatPrice(pos.tpPrice, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                                   {pos.pendingTpTriggered ? ' (pending)' : ''}
                                 </span>
                               )}
                               {pos.slPrice && (
                                 <span style={{ color: 'var(--short)' }}>
-                                  SL ${formatPrice(pos.slPrice, pos.szDecimals)}
+                                  SL ${formatPrice(pos.slPrice, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                                 </span>
                               )}
                             </div>
@@ -383,7 +385,7 @@ export function BottomDockPanel() {
                                 setActionFeedback({
                                   kind: res.ok ? 'ok' : 'err',
                                   text: res.ok
-                                    ? `Closed ${pos.coin} @ $${formatPrice(closeExec, pos.szDecimals)}`
+                                    ? `Closed ${pos.coin} @ $${formatPrice(closeExec, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}`
                                     : (res.error ?? 'Close failed'),
                                 });
                               }}
@@ -459,7 +461,7 @@ export function BottomDockPanel() {
                         </span>
                       </td>
                       <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
-                        ${formatPrice(ord.limitPrice, ord.szDecimals)}
+                        ${formatPrice(ord.limitPrice, ord.szDecimals, markets[ord.coin]?.rules?.priceDecimals)}
                       </td>
                       <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                         {formatUsd(ord.sizeUsd)}
@@ -468,8 +470,8 @@ export function BottomDockPanel() {
                         {formatUsd(ord.reservedMargin)}
                       </td>
                       <td className="font-mono-num px-2 py-1.5 text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        {ord.tpPrice ? `TP $${formatPrice(ord.tpPrice, ord.szDecimals)}` : '—'}{' '}
-                        {ord.slPrice ? `SL $${formatPrice(ord.slPrice, ord.szDecimals)}` : ''}
+                        {ord.tpPrice ? `TP $${formatPrice(ord.tpPrice, ord.szDecimals, markets[ord.coin]?.rules?.priceDecimals)}` : '—'}{' '}
+                        {ord.slPrice ? `SL $${formatPrice(ord.slPrice, ord.szDecimals, markets[ord.coin]?.rules?.priceDecimals)}` : ''}
                       </td>
                       <td className="px-3 py-1.5 text-right">
                         <button
@@ -546,7 +548,7 @@ export function BottomDockPanel() {
                         </span>
                       </td>
                       <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
-                        ${formatPrice(fill.price)}
+                        ${formatPrice(fill.price, markets[fill.coin]?.szDecimals, markets[fill.coin]?.rules?.priceDecimals)}
                       </td>
                       <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                         {formatUsd(fill.notionalUsd)}

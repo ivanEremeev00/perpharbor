@@ -20,7 +20,6 @@ import {
   formatPrice,
   formatUsd,
   getPricePrecision,
-  getPriceTickSize,
 } from '../engine/perpMath';
 import { usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
@@ -35,6 +34,8 @@ interface CrosshairOhlcv {
 }
 
 export function ChartPanel() {
+  const feedSession = useMarketStore(s => s.feedSession);
+  const candleError = useMarketStore(s => s.candleError);
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const activeTimeframe = useMarketStore((s) => s.activeTimeframe);
   const setActiveTimeframe = useMarketStore((s) => s.setActiveTimeframe);
@@ -58,6 +59,11 @@ export function ChartPanel() {
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const lastCandleTimeRef = useRef<number>(0);
   const lastCrosshairTimeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setHoveredBar(null);
+    lastCrosshairTimeRef.current = null;
+  }, [feedSession, activeCoin, activeTimeframe]);
 
   // Initialize chart once
   useEffect(() => {
@@ -174,8 +180,8 @@ export function ChartPanel() {
 
   // Dynamically set per-instrument price precision & minMove (P2-02)
   const refPriceForPrecision = markPrice || latestCandle?.close || candles[candles.length - 1]?.close || 0;
-  const pricePrecision = refPriceForPrecision > 0 ? getPricePrecision(refPriceForPrecision, szDecimals) : 2;
-  const priceMinMove = refPriceForPrecision > 0 ? getPriceTickSize(refPriceForPrecision, szDecimals) : 0.01;
+  const pricePrecision = market?.rules?.priceDecimals ?? (refPriceForPrecision > 0 ? getPricePrecision(refPriceForPrecision, szDecimals) : 2);
+  const priceMinMove = 10 ** -pricePrecision;
 
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
@@ -420,7 +426,7 @@ export function ChartPanel() {
                 color: position.side === 'long' ? 'var(--long)' : 'var(--short)',
               }}
             >
-              {position.side.toUpperCase()} @ {formatPrice(position.entryPrice, szDecimals)} · {formatUsd(uPnl, true)}
+              {position.side.toUpperCase()} @ {formatPrice(position.entryPrice, szDecimals, market?.rules?.priceDecimals)} · {formatUsd(uPnl, true)}
             </span>
           )}
           <button
@@ -436,6 +442,7 @@ export function ChartPanel() {
 
       {/* Canvas Container + Floating Top-Left Live OHLCV Overlay */}
       <div className="relative min-h-[200px] flex-1 w-full">
+        {candleError && <p role="status" className="absolute bottom-1 left-2 z-10 text-xs" style={{ color: 'var(--warning)' }}>{candleError}</p>}
         {activeBar && (
           <div
             data-testid="chart-ohlcv-overlay"
@@ -445,16 +452,16 @@ export function ChartPanel() {
             }}
           >
             <span style={{ color: 'var(--text-muted)' }}>
-              O <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.open, szDecimals)}</span>
+              O <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.open, szDecimals, market?.rules?.priceDecimals)}</span>
             </span>
             <span style={{ color: 'var(--text-muted)' }}>
-              H <span style={{ color: 'var(--long)' }}>{formatPrice(activeBar.high, szDecimals)}</span>
+              H <span style={{ color: 'var(--long)' }}>{formatPrice(activeBar.high, szDecimals, market?.rules?.priceDecimals)}</span>
             </span>
             <span style={{ color: 'var(--text-muted)' }}>
-              L <span style={{ color: 'var(--short)' }}>{formatPrice(activeBar.low, szDecimals)}</span>
+              L <span style={{ color: 'var(--short)' }}>{formatPrice(activeBar.low, szDecimals, market?.rules?.priceDecimals)}</span>
             </span>
             <span style={{ color: 'var(--text-muted)' }}>
-              C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close, szDecimals)}</span>
+              C <span style={{ color: 'var(--text-primary)' }}>{formatPrice(activeBar.close, szDecimals, market?.rules?.priceDecimals)}</span>
             </span>
             <span
               data-testid="chart-ohlcv-delta"
