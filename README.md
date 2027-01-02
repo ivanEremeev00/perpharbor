@@ -20,7 +20,9 @@ Select **Hyperliquid** or **Lighter** in the terminal header. **Live** reads the
 - **Isolated Paper Execution Engine (`src/engine/`):**
   - New Paper accounts start with $10,000 per venue, market and feed mode. Choosing a different market switches the ledger along with its balance, positions, resting orders, fills and consumed depth. The selected market advances while the terminal is open with fresh depth. A disconnect, broken sequence or book older than 30 seconds pauses fills until a valid book arrives. Demo is selected explicitly.
   - Existing Hyperliquid v2 accounts are imported on first access. The original and a byte-for-byte backup remain in browser storage. Positions, reservations, fills and consumed quotes follow their symbols. Because v2 recorded a single free-cash balance, it is divided equally among the markets represented in that ledger. A ledger with no market records assigns its balance to BTC. Layout and branding use their existing storage keys.
-  - Lighter Paper uses the public base/quote minima, maximum order value, lot, tick, leverage, maintenance margin and published maker/taker fees. Funding is informational. Paper estimates isolated settlement and does not model queue priority at the venue or credit/debit funding.
+  - The market selector includes archived Paper accounts. You can inspect balances, positions and fills, and cancel resting orders to release their reserve. Archived markets have no executable prices. Active markets pause in tabs where they are unselected.
+  - Account writes use an origin-wide Web Lock per persisted ledger in a secure browser context. Confirmed fills are persisted before they appear. A storage error blocks the change. Close and risk exits sweep available displayed depth and retain any residual position. Reverse requires depth for both legs.
+  - Lighter Paper applies the public base/quote minima to maker orders. The simulator has a $1 minimum for opening orders. It uses the exchange maximum order value, lot, tick, leverage, maintenance margin and published maker/taker fees. Funding is informational. Paper estimates isolated settlement and does not model queue priority at the venue or credit/debit funding.
   - Hyperliquid single-tier isolated liquidation math (`mmr = 1 / (2 * maxLeverage)` with side-specific denominator), Hyperliquid Tier-0 fee schedule (`4.5 bps` taker / `1.5 bps` maker + optional `0–10 bps` builder fee), strict side/entry TP/SL bracket validation with gap-through fill pricing, marketable-limit immediate taker execution, FIFO price-time priority for resting limits with snapshotted fee terms, atomic preflighted Reverse, and unified isolated close settlement.
 - **Full Institutional Trade Screen:**
   - Desktop (`>= 900px`): Drag a panel tab or its header to dock it. Chart stays visible. The **Layout** menu switches between Standard, Left Ticket, and Focus Chart, locks the workspace, or resets the selected preset. The layout is saved locally.
@@ -50,6 +52,8 @@ With the production preview running, point `CHROMIUM_PATH` at a Chromium executa
 npm run test:browser -- live
 npm run test:browser -- switch
 ```
+
+Run `node scripts/paper-browser.mjs` against the same preview for deterministic concurrent-tab, archive, storage failure, and mobile checks. The script intercepts public market traffic locally.
 
 Set `TERMINAL_URL` if the preview uses another address. The default is `http://127.0.0.1:4173`.
 

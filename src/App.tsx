@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { connectPaperStorage } from './engine/paperStore';
 import { BrandDrawer } from './components/BrandDrawer';
 import { DesktopWorkspace } from './components/DesktopWorkspace';
 import { Header } from './components/Header';
@@ -24,9 +25,11 @@ export function App() {
   useEffect(() => {
     const startFeed = useMarketStore.getState().startFeed;
     const stopFeed = useMarketStore.getState().stopFeed;
+    const disconnectStorage = connectPaperStorage();
     startFeed();
     return () => {
       stopFeed();
+      disconnectStorage();
     };
   }, []);
 

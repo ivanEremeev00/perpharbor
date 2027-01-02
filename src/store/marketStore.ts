@@ -1,3 +1,4 @@
+import { isOlderLighterCandle } from '../adapters/lighterProtocol';
 import { create } from 'zustand';
 import {
   MarketFeedController,
@@ -11,7 +12,7 @@ import {
   type TopQuote,
   type TradeTick,
 } from '../adapters';
-import { usePaperStore } from '../engine/paperStore';
+import { savedPaperMarkets, transactPaper, usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from './brandStore';
 
 export const MAX_CANDLE_BUFFER = 500;
@@ -121,6 +122,7 @@ export function mergeCandleSnapshotWithLive(
   snapshotBars: readonly CandleBar[],
   wsBars: Record<number, WsCandleRecord> | readonly CandleBar[],
   snapshotRequestedAt = 0,
+  lighter = false,
 ): CandleBar[] {
   const normalizedSnap = normalizeCandles(snapshotBars);
   const wsList: WsCandleRecord[] = Array.isArray(wsBars)
@@ -137,7 +139,10 @@ export function mergeCandleSnapshotWithLive(
     byTime.set(bar.time, bar);
   }
   for (const rec of wsList) {
-    if (rec.bar.time > snapshotMaxTime || rec.receivedAt >= snapshotRequestedAt) {
+    const snapshot = byTime.get(rec.bar.time);
+    if (lighter && snapshot && isOlderLighterCandle(rec.bar, snapshot)) continue;
+    if (rec.bar.time > snapshotMaxTime || rec.receivedAt >= snapshotRequestedAt ||
+        (lighter && snapshot && isOlderLighterCandle(snapshot, rec.bar))) {
       byTime.set(rec.bar.time, rec.bar);
     }
   }
@@ -213,6 +218,7 @@ export interface MarketState {
   startFeed: (mode?: FeedMode, selection?: Partial<Omit<Selection, 'feedMode'>>) => void;
   setFeedMode: (mode: FeedMode) => void;
   setActiveCoin: (coin: string) => void;
+  openArchive: (coin: string, directory: Record<string, MarketTicker>) => void;
   setActiveTimeframe: (tf: Timeframe) => void;
   stopFeed: () => void;
 }
@@ -248,7 +254,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     // Isolate paper account per source; pause live execution until fresh live data arrives (P1-01)
     const paper = usePaperStore.getState();
     paper.selectMarket(venue, activeCoin, targetMode);
-    usePaperStore.setState({ bookTime: 0 });
+    usePaperStore.setState({ depth: null, quote: null, bookTime: 0 });
     paper.setLiveExecutionPaused(targetMode === 'live');
 
     const reqKey = bufferKey(venue, targetMode, activeCoin, activeTimeframe);
@@ -277,7 +283,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       bookWatchdog = setInterval(() => {
         const { orderBook, status } = get();
         if (status === 'live' && orderBook && Date.now() - orderBook.timestamp > QUOTE_FRESHNESS_MS) {
-          usePaperStore.setState({ liveExecutionPaused: true, bookTime: 0 });
+          usePaperStore.setState({ liveExecutionPaused: true, depth: null, quote: null, bookTime: 0 });
           set({ status: 'stale', statusReason: 'Order book expired. Waiting for fresh depth',
             orderBook: null, topQuote: null, quotesByCoin: {} });
         }
@@ -288,7 +294,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (get().feedSession !== nextSession) return;
         if (targetMode === 'live') {
           if (status === 'reconnecting' || status === 'stale') {
-            usePaperStore.setState({ bookTime: 0 });
+            usePaperStore.setState({ depth: null, quote: null, bookTime: 0 });
             set({ orderBook: null, topQuote: null, quotesByCoin: {} });
           }
           if (status === 'live' && !get().orderBook) return;
@@ -304,7 +310,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       onQuoteExpired: (reason) => {
         if (get().feedSession !== nextSession) return;
         // Expire stale executable quotes immediately and pause live paper execution (P1-05)
-        usePaperStore.setState({ liveExecutionPaused: true, bookTime: 0 });
+        usePaperStore.setState({ liveExecutionPaused: true, depth: null, quote: null, bookTime: 0 });
         set((s) => {
           const clearedMarkets: Record<string, MarketTicker> = {};
           for (const [k, m] of Object.entries(s.markets)) {
@@ -346,6 +352,10 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         let nextCoin = cur.activeCoin;
         let coinChanged = false;
         if (replace && Object.keys(nextMarkets).length > 0 && !nextMarkets[cur.activeCoin]) {
+          if (savedPaperMarkets(venue, targetMode, nextMarkets).includes(cur.activeCoin)) {
+            cur.openArchive(cur.activeCoin, nextMarkets);
+            return;
+          }
           nextCoin = nextMarkets.BTC ? 'BTC' : Object.keys(nextMarkets)[0]!;
           coinChanged = nextCoin !== cur.activeCoin;
         }
@@ -374,7 +384,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         }
       },
 
-      onMarkPrices: (marks) => {
+      onMarkPrices: (marks, observedAt) => {
         if (get().feedSession !== nextSession) return;
         const state = get();
         const feed = state.effectiveFeed;
@@ -426,7 +436,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
               bestBid: isBidFresh ? observed!.bestBid : 0,
               bestAsk: isAskFresh ? observed!.bestAsk : 0,
             };
-            paper.processMarkTick(feed, coin, markPx, builderFeeBps, quoteForCoin);
+            void transactPaper(() => paper.processMarkTick(feed, coin, markPx, builderFeeBps, quoteForCoin, observedAt), () => get().feedSession === nextSession);
           }
         }
       },
@@ -491,6 +501,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         const existingQuote = state.quotesByCoin[quote.coin];
         const mergedQuote = mergeMonotonicTopQuote(existingQuote, stampedQuote);
         if (mergedQuote === existingQuote) return;
+        if (quote.coin === state.activeCoin) usePaperStore.setState({ quote: mergedQuote });
 
         set((s) => {
           const prevMarket = s.markets[quote.coin];
@@ -516,12 +527,12 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         if (!obsFresh) return;
         const ledger = usePaperStore.getState().accounts[feed];
         if (
-          ledger.positions[quote.coin]?.pendingTpTriggered ||
+          ledger.positions[quote.coin]?.pendingExit || ledger.positions[quote.coin]?.pendingTpTriggered ||
           ledger.openOrders.some((o) => o.coin === quote.coin)
         ) {
           const builderFeeBps = venue === 'lighter' ? 0 : useBrandStore.getState().builderFeeBps;
           const marketTierCap = get().markets[quote.coin]?.singleTierMaxNotionalUsd;
-          usePaperStore.getState().processQuoteTick(
+          void transactPaper(() => usePaperStore.getState().processQuoteTick(
             feed,
             quote.coin,
             mergedQuote.bestBid,
@@ -532,7 +543,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
             marketTierCap,
             mergedQuote.timestamp,
             mergedQuote,
-          );
+          ), () => get().feedSession === nextSession && get().topQuote === mergedQuote);
         }
       },
 
@@ -544,14 +555,14 @@ export const useMarketStore = create<MarketState>((set, get) => ({
           book.bids[0]!.price < book.asks[0]!.price && Math.abs(Date.now() - book.timestamp) <= QUOTE_FRESHNESS_MS;
         if (targetMode === 'live') {
           if (get().orderBook && book.timestamp < get().orderBook!.timestamp) return;
-          usePaperStore.setState({ bookTime: fresh ? book.timestamp : 0, liveExecutionPaused: !fresh });
+          usePaperStore.setState({ depth: fresh ? book : null, bookTime: fresh ? book.timestamp : 0, liveExecutionPaused: !fresh });
           if (!fresh) {
             set({ status: 'stale', statusReason: 'Waiting for fresh two-sided depth', orderBook: null, topQuote: null, quotesByCoin: {} });
             return;
           }
           set({ orderBook: book, status: 'live', statusReason: null });
         } else {
-          usePaperStore.setState({ bookTime: fresh ? book.timestamp : 0 });
+          usePaperStore.setState({ depth: fresh ? book : null, bookTime: fresh ? book.timestamp : 0 });
           set({ orderBook: book });
         }
       },
@@ -586,7 +597,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         const wsRecords = cur.wsCandlesByKey[key] ?? {};
         // Use per-fetch boundary (including reconnect backfill!) so fresh REST updates stale WS bars (P2-07)
         const boundaryTs = fetchStartedAt ?? cur.snapshotRequestedAtByKey[key] ?? 0;
-        const merged = mergeCandleSnapshotWithLive(incoming, wsRecords, boundaryTs);
+        const merged = mergeCandleSnapshotWithLive(incoming, wsRecords, boundaryTs, venue === 'lighter');
         const minRetainedTime = merged[0]?.time;
         const prunedWs = pruneWsCandleCache(wsRecords, MAX_CANDLE_BUFFER, minRetainedTime);
         set((s) => ({
@@ -605,6 +616,9 @@ export const useMarketStore = create<MarketState>((set, get) => ({
 
         const key = bufferKey(cur.venue, cur.effectiveFeed, coin, timeframe, cur.markets[coin]?.marketId);
         if (cur.latestCandle && candle.time < cur.latestCandle.time) return;
+        if (candle.time > Date.now() / 1000) return;
+        const previous = cur.latestCandle;
+        if (venue === 'lighter' && previous?.time === candle.time && isOlderLighterCandle(candle, previous)) return;
         const merged = upsertCandleBar(cur.candleBuffers[key] ?? cur.candles, candle);
         const prevWs = cur.wsCandlesByKey[key] ?? {};
         const minRetainedTime = merged[0]?.time;
@@ -632,11 +646,29 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     get().startFeed(mode);
   },
 
+  openArchive: (coin, directory) => {
+    const cur = get();
+    cur.stopFeed();
+    usePaperStore.getState().selectMarket(cur.venue, coin, cur.feedMode);
+    set({ status: 'archived', statusReason: null, activeCoin: coin, markets: directory,
+      orderBook: null, topQuote: null, quotesByCoin: {}, trades: [], candles: [], latestCandle: null,
+      candleError: null, candleVersion: cur.candleVersion + 1 });
+    remember(get());
+  },
+
   setActiveCoin: (coin) => {
     const cur = get();
     if (coin === cur.activeCoin) return;
     // Refuse selecting an unsupported symbol once the current feed universe has loaded (P1-02)
+    if (!cur.markets[coin] && savedPaperMarkets(cur.venue, cur.feedMode, cur.markets).includes(coin)) {
+      cur.openArchive(coin, cur.markets);
+      return;
+    }
     if (Object.keys(cur.markets).length > 0 && !cur.markets[coin]) return;
+    if (cur.status === 'archived') {
+      cur.startFeed(undefined, { activeCoin: coin });
+      return;
+    }
 
     if (cur.venue === 'lighter' && cur.feedMode === 'live') {
       set({ activeCoin: coin, status: 'connecting', statusReason: null, orderBook: null, topQuote: null,
@@ -652,10 +684,6 @@ export const useMarketStore = create<MarketState>((set, get) => ({
   setActiveTimeframe: (tf) => {
     const cur = get();
     if (tf === cur.activeTimeframe) return;
-    if (cur.venue === 'hyperliquid' && cur.feedMode === 'live') {
-      get().startFeed(undefined, { activeTimeframe: tf });
-      return;
-    }
     const nextKey = bufferKey(cur.venue, cur.effectiveFeed, cur.activeCoin, tf, cur.markets[cur.activeCoin]?.marketId);
     const cached = cur.candleBuffers[nextKey] ?? [];
     set((s) => ({
@@ -666,17 +694,14 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       snapshotRequestedAtByKey: { ...s.snapshotRequestedAtByKey, [nextKey]: Date.now() },
     }));
     remember(get());
-    if (cur.feedMode === 'live') {
-      usePaperStore.setState({ bookTime: 0, liveExecutionPaused: true });
-      set({ status: 'connecting', statusReason: null, candleError: null, orderBook: null, topQuote: null, quotesByCoin: {} });
-    }
+    set({ candleError: null });
     controller.subscribeMarket(cur.activeCoin, tf);
   },
 
   stopFeed: () => {
     set((s) => ({ feedSession: s.feedSession + 1 }));
     clearInterval(bookWatchdog);
-    usePaperStore.setState({ bookTime: 0, liveExecutionPaused: true });
+    usePaperStore.setState({ depth: null, quote: null, bookTime: 0, liveExecutionPaused: true });
     controller.stop();
   },
 }));

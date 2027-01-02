@@ -18,7 +18,7 @@ import {
   type OrderType,
   type Side,
 } from '../engine/perpMath';
-import { remainingMarketDepth, usePaperStore } from '../engine/paperStore';
+import { remainingMarketDepth, transactPaper, usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
 import type { OrderBookSnapshot, TopQuote } from '../adapters';
@@ -143,6 +143,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const quotesByCoin = useMarketStore((s) => s.quotesByCoin);
   const builderFeeBps = useBrandStore(s => venue === 'lighter' ? 0 : s.builderFeeBps);
 
+  const archived = useMarketStore(s => s.status === 'archived');
   const activeFeed = usePaperStore((s) => s.activeFeed);
   const liveExecutionPaused = usePaperStore((s) => s.liveExecutionPaused);
   const consumedQuotes = usePaperStore((s) => s.accounts[s.activeFeed].consumedQuotes);
@@ -429,7 +430,10 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    void transactPaper(submitOrder);
+  };
 
+  const submitOrder = () => {
     if (isPaused) {
       setFeedback({
         kind: 'err',
@@ -536,6 +540,17 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     }
   };
 
+  if (archived) {
+    return <section className="p-3 text-xs" data-testid="archived-paper">
+      <strong>{activeCoin} archived Paper account</strong>
+      <dl className="my-2 grid grid-cols-2 gap-1">
+        <dt>Free balance</dt><dd>{formatUsd(cashBalance)}</dd>
+        <dt>Position margin</dt><dd>{formatUsd(Object.values(positions).reduce((sum, p) => sum + p.margin, 0))}</dd>
+        <dt>Order reserves</dt><dd>{formatUsd(openOrders.reduce((sum, order) => sum + order.reservedMargin + order.reservedFee, 0))}</dd>
+      </dl>
+      <p>Positions, reserved orders and trade history are available in the account panel. Open orders can be cancelled to release their reserve.</p>
+    </section>;
+  }
   if (venue === 'lighter' && activeFeed === 'live' && !market?.rules) {
     return <p role="status" className="p-3 text-xs" style={{ color: 'var(--text-muted)' }}>Waiting for Lighter market details</p>;
   }
@@ -549,7 +564,9 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       <form onSubmit={handleSubmit} className="mx-auto flex min-h-0 w-full max-w-[420px] flex-1 flex-col overflow-hidden">
         {/* Scrollable Form Body */}
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-2">
-          {/* Slim 1-row Paper Account Bar */}
+          <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+            This tab processes Paper orders and risk checks for the selected market. Other markets pause until selected.
+          </p>
           <div
             className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5"
             style={{
@@ -578,7 +595,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
               type="button"
               data-testid="reset-paper-btn"
               onClick={() => {
-                resetAccount();
+                void transactPaper(() => resetAccount());
                 setActivePct(null);
                 setFeedback({
                   kind: 'ok',
@@ -978,12 +995,12 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
 
           {market?.rules && (
             <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-              Tick {10 ** -market.rules.priceDecimals} · Lot {10 ** -szDecimals} {activeCoin} · Min {market.rules.minBase} {activeCoin} / {market.rules.minQuote} USDC · Max {market.rules.maxOrderQuote.toLocaleString('en-US')} USDC
+              Tick {10 ** -market.rules.priceDecimals} · Lot {10 ** -szDecimals} {activeCoin} · Paper minimum $1 · Maker minimum {market.rules.minBase} {activeCoin} / {market.rules.minQuote} USDC · Max {market.rules.maxOrderQuote.toLocaleString('en-US')} USDC
             </p>
           )}
           {market?.rules && sizeUsd > 0 && executionPrice > 0 && (
             <p className="text-[11px]" style={{ color: 'var(--warning)' }}>
-              {instrumentOrderError(market.rules, quantizeSize(sizeUsd / executionPrice, szDecimals), executionPrice)}
+              {instrumentOrderError(market.rules, quantizeSize(sizeUsd / executionPrice, szDecimals), executionPrice, orderType === 'limit' && !preview.isMarketableLimit)}
             </p>
           )}
           {preview.exceedsSingleTierLimit && (

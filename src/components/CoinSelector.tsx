@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Search } from 'lucide-react';
+import { savedPaperMarkets } from '../engine/paperStore';
 import { brandConfig } from '../config/brand.config';
 import { formatCompactUsd, formatPct, formatPrice } from '../engine/perpMath';
 import { useMarketStore } from '../store/marketStore';
 
 export function CoinSelector() {
+  const venue = useMarketStore(s => s.venue);
+  const feed = useMarketStore(s => s.feedMode);
   const activeCoin = useMarketStore((s) => s.activeCoin);
   const markets = useMarketStore((s) => s.markets);
   const setActiveCoin = useMarketStore((s) => s.setActiveCoin);
@@ -51,6 +54,7 @@ export function CoinSelector() {
     });
   }, [markets, query]);
 
+  const archived = useMemo(() => open ? savedPaperMarkets(venue, feed, markets).filter(coin => !markets[coin] && coin.toUpperCase().includes(query.trim().toUpperCase())) : [], [open, venue, feed, markets, query]);
   const activeMarket = markets[activeCoin];
 
   return (
@@ -84,7 +88,8 @@ export function CoinSelector() {
 
       {open && (
         <div
-          className="absolute left-0 top-full z-50 mt-2 w-[320px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl"
+          data-testid="market-menu"
+          className="fixed left-3 z-50 mt-2 w-[320px] sm:absolute sm:left-0 sm:top-full max-w-[calc(100vw-24px)] overflow-hidden rounded-xl"
           style={{
             backgroundColor: 'var(--bg-chrome)',
             border: '1px solid var(--border-strong)',
@@ -162,7 +167,13 @@ export function CoinSelector() {
                 </button>
               );
             })}
-            {sortedMarkets.length === 0 && (
+            {archived.map(coin => (
+              <button type="button" className="flex w-full justify-between px-3 py-2 text-xs" key={coin}
+                data-testid={`coin-option-${coin}`} onClick={() => { setActiveCoin(coin); setOpen(false); setQuery(''); }}>
+                <span>{coin}</span><span>Archived Paper account</span>
+              </button>
+            ))}
+            {sortedMarkets.length === 0 && archived.length === 0 && (
               <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
                 No markets match &ldquo;{query}&rdquo;
               </div>

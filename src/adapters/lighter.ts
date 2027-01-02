@@ -2,6 +2,7 @@ import {
   applyLighterStats,
   isRecord,
   LighterBook,
+  lighterBookMicros,
   parseLighterCandles,
   parseLighterMarkets,
   parseLighterTrades,
@@ -43,6 +44,10 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
   private session = new AbortController();
   private marketSession = new AbortController();
   private candleSession = new AbortController();
+  private bookWatermarks = new Map<number, { nonce: number; micros: number }>();
+  private statsTime = new Map<number, number>();
+  private intervalTimer?: ReturnType<typeof setTimeout>;
+  private subscribedInterval?: Timeframe;
   private socket: WebSocket | null = null;
   private retry?: ReturnType<typeof setTimeout>;
   private directoryGeneration = 0;
@@ -104,6 +109,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       }
       this.markets = markets;
       this.callbacks?.onMarkets(markets, true);
+      if (signal.aborted) return;
       // The store may synchronously choose a supported coin in onMarkets.
       if (!this.socket && !this.retry && markets[this.coin]) this.startMarket();
       if (generation !== this.directoryGeneration) return;
@@ -116,17 +122,44 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
   }
 
   subscribeMarket(coin: string, timeframe: Timeframe) {
-    const changed = coin !== this.coin || timeframe !== this.timeframe;
+    const prevCoin = this.coin, prevTimeframe = this.timeframe;
     this.coin = coin;
     this.timeframe = timeframe;
     if (!this.callbacks || !this.markets[coin]) return;
-    if (changed) {
+    if (coin === prevCoin && timeframe !== prevTimeframe) {
+      this.changeInterval();
+    } else if (coin !== prevCoin) {
       this.attempt = 0;
       this.startMarket();
     }
   }
 
+  private changeInterval() {
+    clearTimeout(this.intervalTimer);
+    this.candleSession.abort();
+    clearTimeout(this.candleTimer);
+    if (!this.socket) return;
+    if (this.socket.readyState === 1 && this.subscribedInterval !== this.timeframe) {
+      const delay = reservePublicRead();
+      if (delay) {
+        this.callbacks?.onCandleError?.('Waiting for Lighter candle subscription budget');
+        this.intervalTimer = setTimeout(() => this.changeInterval(), delay);
+        return;
+      }
+      const channel = 'candle/' + this.markets[this.coin]!.marketId + '/';
+      if (this.subscribedInterval)
+        this.socket.send(JSON.stringify({ type: 'unsubscribe', channel: channel + this.subscribedInterval }));
+      this.socket.send(JSON.stringify({ type: 'subscribe', channel: channel + this.timeframe }));
+      this.subscribedInterval = this.timeframe;
+    }
+    this.startCandles();
+  }
+
   private stopSocket() {
+    clearTimeout(this.intervalTimer);
+    clearTimeout(this.candleTimer);
+    this.candleSession.abort();
+    this.subscribedInterval = undefined;
     this.marketSession.abort();
     clearTimeout(this.retry);
     this.retry = undefined;
@@ -176,7 +209,9 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       return;
     }
     this.socket = socket;
-    const book = new LighterBook();
+    const watermark = this.bookWatermarks.get(market.marketId!) ?? { nonce: -1, micros: 0 };
+    this.bookWatermarks.set(market.marketId!, watermark);
+    const book = new LighterBook(watermark);
     let lastBookAt = 0;
     let lastPing = Date.now();
     const started = Date.now();
@@ -196,6 +231,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
     }, 1000);
     socket.onopen = () => {
       if (signal.aborted) return;
+      this.subscribedInterval = this.timeframe;
       for (const channel of [
         `order_book/${market.marketId}`,
         `trade/${market.marketId}`,
@@ -225,13 +261,14 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
           frame.channel === 'order_book' + suffix &&
           (frame.type === 'subscribed/order_book' || frame.type === 'update/order_book')
         ) {
-          const snapshot = book.apply(market.coin, frame.type === 'subscribed/order_book', frame);
-          if (!snapshot) return;
           const now = Date.now();
-          if (snapshot.timestamp < now - BOOK_MAX_AGE_MS || snapshot.timestamp > now + 5000) {
+          const timestamp = lighterBookMicros(frame) / 1000;
+          if (timestamp < now - BOOK_MAX_AGE_MS || timestamp > now + 5000) {
             this.reconnect('Lighter order book timestamp is stale', true);
             return;
           }
+          const snapshot = book.apply(market.coin, frame.type === 'subscribed/order_book', frame);
+          if (!snapshot) return;
           lastBookAt = Math.min(now, snapshot.timestamp);
           const ask = snapshot.asks[0],
             bid = snapshot.bids[0];
@@ -262,7 +299,8 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
           frame.channel === 'candle' + suffix + ':' + this.timeframe &&
           (frame.type === 'subscribed/candle' || frame.type === 'update/candle')
         ) {
-          for (const bar of parseLighterCandles(frame.candles))
+          if (typeof frame.timestamp === 'number' && frame.timestamp > Date.now() + 5000) return;
+          for (const bar of parseLighterCandles(frame.candles, typeof frame.timestamp === 'number' ? frame.timestamp : undefined))
             this.callbacks?.onCandleUpdate(market.coin, this.timeframe, bar);
         } else if (
           frame.channel === 'trade' + suffix &&
@@ -279,15 +317,18 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
           frame.market_stats.market_id === market.marketId &&
           frame.market_stats.symbol === market.coin &&
           typeof frame.timestamp === 'number' &&
-          Math.abs(Date.now() - frame.timestamp) <= BOOK_MAX_AGE_MS
+          frame.timestamp >= Date.now() - BOOK_MAX_AGE_MS && frame.timestamp <= Date.now() + 5000
         ) {
+          const id = market.marketId!;
+          if (frame.timestamp <= (this.statsTime.get(id) ?? 0)) return;
+          this.statsTime.set(id, frame.timestamp);
           const updated = applyLighterStats(
             this.markets[market.coin] ?? market,
             frame.market_stats,
             frame.timestamp,
           );
           this.callbacks?.onMarkets({ [market.coin]: updated });
-          if (updated.markPrice > 0) this.callbacks?.onMarkPrices({ [market.coin]: updated.markPrice });
+          if (updated.markPrice > 0) this.callbacks?.onMarkPrices({ [market.coin]: updated.markPrice }, frame.timestamp);
         }
       } catch {
         this.reconnect('Lighter stream lost continuity. Requesting a new snapshot');

@@ -130,7 +130,7 @@ describe('Lighter public protocol', () => {
   });
 
   it('uses base volume, millisecond bar start and the taker side, merging liquidation duplicates', () => {
-    const t = 1_798_848_900_000;
+    const t = 1_700_000_000_000;
     const raw = { t, o: 11, h: 12, l: 9, c: 10, v: 3, V: 32 };
     expect(parseLighterCandles([raw, { ...raw, c: 11 }, { ...raw, l: -1 }])).toEqual([
       { time: t / 1000, open: 11, high: 12, low: 9, close: 11, volume: 3 },
@@ -172,8 +172,10 @@ describe('Lighter public protocol', () => {
     ]);
     expect(book.apply('BTC', false, diff)).toBeNull();
     expect(() => book.apply('BTC', false, frame(false, 98, 102, 60020))).toThrow(/gap/);
-    expect(book.apply('BTC', true, frame(true, 0, 300, 59950))?.bids).toHaveLength(1);
-    expect(() => book.apply('BTC', false, frame(false, 300, 301, 60500))).toThrow(/Crossed/);
+    expect(() => book.apply('BTC', true, frame(true, 0, 4, 59950))).toThrow(/older than observed|second book snapshot/);
+    const recovered = new LighterBook();
+    expect(recovered.apply('BTC', true, frame(true, 0, 300, 59950))?.bids).toHaveLength(1);
+    expect(() => recovered.apply('BTC', false, frame(false, 300, 301, 60500))).toThrow(/Crossed/);
   });
 });
 
@@ -218,7 +220,7 @@ describe('Lighter connection lifecycle', () => {
     expect(cb.onOrderBook.mock.lastCall?.[0].bids[0].price).toBe(59900);
     adapter.subscribeMarket('ETH', '1m');
     const eth = sockets[2]!;
-    const bar = { t: Math.floor(Date.now() / 60_000) * 60_000, o: 11, h: 12, l: 10, c: 12, v: 2 };
+    const bar = { t: Math.floor(Date.now() / 60_000) * 60_000 - 60_000, o: 11, h: 12, l: 10, c: 12, v: 2 };
     for (const resolve of histories.slice(0, 2)) resolve(Response.json({ code: 200, r: '15m', c: [bar] }));
     histories[2]!(Response.json({ code: 200, r: '1m', c: [bar] }));
     await vi.advanceTimersByTimeAsync(0);
@@ -316,4 +318,62 @@ it('discards delayed same-symbol callbacks across venue switches and clears the 
     useMarketStore.getState().stopFeed();
     starts.mockRestore();
   }
+});
+
+it('keeps candle updates monotonic within a bar and discards future buckets', () => {
+  const starts = vi.spyOn(MarketFeedController.prototype, 'start').mockImplementation(() => {});
+  try {
+    useMarketStore.getState().startFeed('live', { venue: 'lighter', activeCoin: 'BTC', activeTimeframe: '15m' });
+    const feed = starts.mock.calls[0]![3];
+    const t = Math.floor(Date.now() / 900000) * 900000;
+    const raw = { t, o: 100, c: 102, l: 99, h: 106, v: 11, i: 51 };
+    for (const [row, time] of [[raw, t], [{ ...raw, c: 100, i: 49 }, t],
+      [{ ...raw, c: 100, v: 4 }, t], [{ ...raw, c: 101 }, t - 1], [{ ...raw, t: t + 900000 }, t]] as const) {
+      for (const bar of parseLighterCandles([row], time)) feed.onCandleUpdate('BTC', '15m', bar);
+    }
+    expect(useMarketStore.getState().latestCandle).toMatchObject({ time: t / 1000, close: 102, volume: 11 });
+  } finally { useMarketStore.getState().stopFeed(); starts.mockRestore(); }
+});
+
+it('switches Hyperliquid intervals on the current controller without invalidating the book', () => {
+  const starts = vi.spyOn(MarketFeedController.prototype, 'start').mockImplementation(() => {});
+  const subscriptions = vi.spyOn(MarketFeedController.prototype, 'subscribeMarket');
+  try {
+    useMarketStore.getState().startFeed('live', { venue: 'hyperliquid', activeCoin: 'BTC', activeTimeframe: '15m' });
+    const feed = starts.mock.calls[0]![3];
+    const snapshot = new LighterBook().apply('BTC', true, frame(true, 0, 10, 60000))!;
+    feed.onOrderBook(snapshot);
+    for (let i = 0; i < 32; i++) useMarketStore.getState().setActiveTimeframe(i % 2 ? '15m' : '1m');
+    expect(starts).toHaveBeenCalledTimes(1);
+    expect(subscriptions).toHaveBeenCalledTimes(32);
+    expect(useMarketStore.getState().orderBook).toBe(snapshot);
+  } finally { useMarketStore.getState().stopFeed(); subscriptions.mockRestore(); starts.mockRestore(); }
+});
+
+it('revokes executable depth on exchange time regression until a current snapshot arrives', async () => {
+  vi.useFakeTimers();
+  const sockets: Socket[] = [];
+  const cb = callbacks();
+  const adapter = new LighterPublicAdapter(async () => Response.json(marketRows), () => {
+    const socket = new Socket();
+    sockets.push(socket);
+    return socket as unknown as WebSocket;
+  });
+  try {
+    adapter.connect('BTC', '1m', cb);
+    await vi.advanceTimersByTimeAsync(0);
+    const t = Date.now();
+    sockets[0]!.emit(frame(true, 0, 10, 59900, 1, t));
+    const removal = frame(false, 10, 11, 59900, 1, t - 1);
+    removal.order_book.asks = [levels(60100, 0)];
+    sockets[0]!.emit(removal);
+    expect(cb.onQuoteExpired).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1100);
+    sockets[1]!.emit(frame(true, 0, 10, 59900));
+    expect(cb.onQuoteExpired).toHaveBeenCalledTimes(2);
+    expect(cb.onTopQuote).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2100);
+    sockets[2]!.emit(frame(true, 0, 12, 59900));
+    expect(cb.onTopQuote).toHaveBeenCalledTimes(2);
+  } finally { adapter.disconnect(); vi.useRealTimers(); }
 });

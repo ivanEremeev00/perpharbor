@@ -1,0 +1,207 @@
+{
+  "version": 2,
+  "accounts": {
+    "live": {
+      "cashBalance": 9883.7562,
+      "positions": {
+        "BTC": {
+          "coin": "BTC",
+          "side": "long",
+          "sizeCoins": 1,
+          "entryPrice": 100,
+          "leverage": 5,
+          "maxLeverage": 40,
+          "szDecimals": 4,
+          "singleTierMaxNotionalUsd": 3000000,
+          "margin": 20,
+          "liqPrice": 81.01265822784809,
+          "tpPrice": null,
+          "slPrice": null,
+          "openedAt": 1798850348483
+        }
+      },
+      "openOrders": [
+        {
+          "id": "ord-1798850348497-ofxda",
+          "seq": 1,
+          "coin": "ETH",
+          "side": "short",
+          "limitPrice": 100,
+          "sizeUsd": 500,
+          "sizeCoins": 5,
+          "leverage": 5,
+          "maxLeverage": 40,
+          "szDecimals": 4,
+          "singleTierMaxNotionalUsd": 3000000,
+          "exchangeMakerFeeBps": 1.5,
+          "builderFeeBps": 1,
+          "reservedMargin": 100,
+          "reservedFee": 0.125,
+          "tpPrice": null,
+          "slPrice": null,
+          "createdAt": 1798850348497
+        }
+      ],
+      "tradeHistory": [
+        {
+          "id": "fill-1798850348498-z09jf",
+          "coin": "SOL",
+          "side": "long",
+          "action": "close",
+          "orderType": "market",
+          "price": 21,
+          "sizeCoins": 4,
+          "notionalUsd": 84,
+          "feeUsd": 0.0378,
+          "builderFeeUsd": 0,
+          "realizedPnl": 4,
+          "timestamp": 1798850348498
+        },
+        {
+          "id": "fill-1798850348498-0zh02",
+          "coin": "SOL",
+          "side": "long",
+          "action": "open",
+          "orderType": "market",
+          "price": 20,
+          "sizeCoins": 4,
+          "notionalUsd": 80,
+          "feeUsd": 0.036,
+          "builderFeeUsd": 0,
+          "realizedPnl": 0,
+          "timestamp": 1798850348498
+        },
+        {
+          "id": "fill-1798850348483-j5wns",
+          "coin": "BTC",
+          "side": "long",
+          "action": "open",
+          "orderType": "market",
+          "price": 100,
+          "sizeCoins": 1,
+          "notionalUsd": 100,
+          "feeUsd": 0.045,
+          "builderFeeUsd": 0,
+          "realizedPnl": 0,
+          "timestamp": 1798850348483
+        }
+      ],
+      "orderSeq": 1,
+      "consumedQuotes": {
+        "BTC:ask": {
+          "timestamp": 1798850348481,
+          "byPrice": {
+            "100": 1
+          }
+        },
+        "SOL:ask": {
+          "timestamp": 1798850348481,
+          "byPrice": {
+            "20": 4
+          }
+        }
+      }
+    },
+    "demo": {
+      "cashBalance": 9767.5124,
+      "positions": {
+        "BTC": {
+          "coin": "BTC",
+          "side": "long",
+          "sizeCoins": 2,
+          "entryPrice": 100,
+          "leverage": 5,
+          "maxLeverage": 40,
+          "szDecimals": 4,
+          "singleTierMaxNotionalUsd": 3000000,
+          "margin": 40,
+          "liqPrice": 81.01265822784809,
+          "tpPrice": null,
+          "slPrice": null,
+          "openedAt": 1798850348499
+        }
+      },
+      "openOrders": [
+        {
+          "id": "ord-1798850348499-qaegh",
+          "seq": 1,
+          "coin": "ETH",
+          "side": "short",
+          "limitPrice": 100,
+          "sizeUsd": 1000,
+          "sizeCoins": 10,
+          "leverage": 5,
+          "maxLeverage": 40,
+          "szDecimals": 4,
+          "singleTierMaxNotionalUsd": 3000000,
+          "exchangeMakerFeeBps": 1.5,
+          "builderFeeBps": 1,
+          "reservedMargin": 200,
+          "reservedFee": 0.25,
+          "tpPrice": null,
+          "slPrice": null,
+          "createdAt": 1798850348499
+        }
+      ],
+      "tradeHistory": [
+        {
+          "id": "fill-1798850348500-knr28",
+          "coin": "SOL",
+          "side": "long",
+          "action": "close",
+          "orderType": "market",
+          "price": 21,
+          "sizeCoins": 8,
+          "notionalUsd": 168,
+          "feeUsd": 0.0756,
+          "builderFeeUsd": 0,
+          "realizedPnl": 8,
+          "timestamp": 1798850348500
+        },
+        {
+          "id": "fill-1798850348499-hdyaz",
+          "coin": "SOL",
+          "side": "long",
+          "action": "open",
+          "orderType": "market",
+          "price": 20,
+          "sizeCoins": 8,
+          "notionalUsd": 160,
+          "feeUsd": 0.072,
+          "builderFeeUsd": 0,
+          "realizedPnl": 0,
+          "timestamp": 1798850348499
+        },
+        {
+          "id": "fill-1798850348499-tjkvw",
+          "coin": "BTC",
+          "side": "long",
+          "action": "open",
+          "orderType": "market",
+          "price": 100,
+          "sizeCoins": 2,
+          "notionalUsd": 200,
+          "feeUsd": 0.09,
+          "builderFeeUsd": 0,
+          "realizedPnl": 0,
+          "timestamp": 1798850348499
+        }
+      ],
+      "orderSeq": 1,
+      "consumedQuotes": {
+        "BTC:ask": {
+          "timestamp": 1798850348481,
+          "byPrice": {
+            "100": 2
+          }
+        },
+        "SOL:ask": {
+          "timestamp": 1798850348481,
+          "byPrice": {
+            "20": 8
+          }
+        }
+      }
+    }
+  }
+}

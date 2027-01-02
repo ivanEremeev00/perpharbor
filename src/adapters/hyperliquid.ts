@@ -15,6 +15,7 @@ export const HYPERLIQUID_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const HYPERLIQUID_WS_URL = 'wss://api.hyperliquid.xyz/ws';
 
 interface HlUniverseAsset {
+  isDelisted?: boolean;
   name: string;
   szDecimals?: number;
   maxLeverage?: number;
@@ -121,7 +122,7 @@ export function parseMetaAndAssetCtxs(payload: unknown): Record<string, MarketTi
   for (let i = 0; i < len; i++) {
     const asset = meta.universe[i];
     const ctx = ctxs[i];
-    if (!asset?.name || !ctx) continue;
+    if (!asset?.name || asset.isDelisted || !ctx) continue;
 
     const markPrice = toNum(ctx.markPx);
     const midPrice = toNum(ctx.midPx, markPrice) || markPrice;
@@ -245,7 +246,7 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
       time?: number;
       levels?: [HlL2LevelRaw[], HlL2LevelRaw[]];
     };
-    if (!bookData.coin || !Array.isArray(bookData.levels) || bookData.levels.length < 2) {
+    if (typeof bookData.time !== 'number' || !Number.isSafeInteger(bookData.time) || bookData.time <= 0 || !bookData.coin || !Array.isArray(bookData.levels) || bookData.levels.length < 2) {
       return { kind: 'ignore' };
     }
     const bids = buildLevels(bookData.levels[0] ?? []);
@@ -264,7 +265,7 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
         spread,
         spreadPct,
         midPrice,
-        timestamp: toNum(bookData.time, Date.now()),
+        timestamp: bookData.time,
       },
     };
   }
@@ -275,7 +276,7 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
       time?: number;
       bbo?: [HlL2LevelRaw | null, HlL2LevelRaw | null];
     };
-    if (!bboData.coin || !Array.isArray(bboData.bbo) || bboData.bbo.length < 2) {
+    if (typeof bboData.time !== 'number' || !Number.isSafeInteger(bboData.time) || bboData.time <= 0 || !bboData.coin || !Array.isArray(bboData.bbo) || bboData.bbo.length < 2) {
       return { kind: 'ignore' };
     }
     const rawBid = bboData.bbo[0];
@@ -300,7 +301,7 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
         midPrice,
         spread,
         spreadPct,
-        timestamp: toNum(bboData.time, Date.now()),
+        timestamp: bboData.time,
       },
     };
   }
@@ -312,7 +313,7 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
       const size = toNum(row.sz);
       if (!row.coin || price <= 0 || size <= 0) continue;
       trades.push({
-        id: row.tid !== undefined ? String(row.tid) : `${row.hash ?? 'hl'}-${row.time}-${price}`,
+        id: row.tid !== undefined ? `${row.time}:${row.coin}:${row.tid}` : `${row.hash ?? 'hl'}-${row.time}-${price}`,
         coin: row.coin,
         side: row.side === 'B' ? 'buy' : 'sell',
         price,
@@ -621,14 +622,15 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       }
       const markets = parseMetaAndAssetCtxs(json);
       if (Object.keys(markets).length > 0) {
+        const directoryChanged = Object.keys(this.marketsCache).some(coin => !markets[coin]);
         this.marketsCache = markets;
         const marks: Record<string, number> = {};
         for (const [k, m] of Object.entries(markets)) {
           marks[k] = m.markPrice;
         }
-        this.callbacks.onMarkets(markets, replaceUniverse && !this.hasReceivedMeta);
+        this.callbacks.onMarkets(markets, directoryChanged || (replaceUniverse && !this.hasReceivedMeta));
         this.hasReceivedMeta = true;
-        this.callbacks.onMarkPrices(marks);
+        this.callbacks?.onMarkPrices(marks);
         return true;
       }
       return false;

@@ -31,6 +31,7 @@ export function Header({ isDesktop }: HeaderProps) {
   const statusReason = useMarketStore((s) => s.statusReason);
   const setFeedMode = useMarketStore((s) => s.setFeedMode);
 
+  const storageError = usePaperStore(s => s.storageError);
   const storageRecovered = usePaperStore((s) => s.storageRecovered);
   const dismissStorageRecovered = usePaperStore((s) => s.dismissStorageRecovered);
 
@@ -186,7 +187,7 @@ export function Header({ isDesktop }: HeaderProps) {
                   backgroundColor: feedMode === 'live' ? statusDotColor : 'var(--text-muted)',
                 }}
               />
-              <span>{feedMode === 'demo' || status === 'live' ? 'Live' : status === 'connecting' ? 'Connecting' : status === 'stale' ? 'Stale' : 'Offline'}</span>
+              <span>{status === 'archived' ? 'Archived' : feedMode === 'demo' || status === 'live' ? 'Live' : status === 'connecting' ? 'Connecting' : status === 'stale' ? 'Stale' : 'Offline'}</span>
             </button>
             <button
               type="button"
@@ -237,6 +238,9 @@ export function Header({ isDesktop }: HeaderProps) {
       )}
 
       {/* Visible Feed Outage / Fallback Banner (P1-01) */}
+      {status === 'archived' && <p role="status" className="px-3 py-1 text-xs">
+        {activeCoin} is archived. You can view the Paper account and cancel open orders. Prices and trading are unavailable.
+      </p>}
       {showOutageBanner && (
         <div
           data-testid="feed-outage-banner"
@@ -272,7 +276,7 @@ export function Header({ isDesktop }: HeaderProps) {
       )}
 
       {/* Storage Recovery Notice (P1-10) */}
-      {storageRecovered && (
+      {(storageError || storageRecovered) && (
         <div
           data-testid="storage-recovered-banner"
           className="flex items-center justify-between gap-2 px-3.5 py-1 text-[11px]"
@@ -282,8 +286,8 @@ export function Header({ isDesktop }: HeaderProps) {
             color: 'var(--text-secondary)',
           }}
         >
-          <span>Incompatible or damaged local paper account data was safely recovered.</span>
-          <button
+          <span role="alert">{storageError ?? 'Local Paper account data is damaged or incomplete. Changes are blocked until the stored data is restored.'}</span>
+          <button hidden={Boolean(storageError)}
             type="button"
             onClick={dismissStorageRecovered}
             className="text-[11px] font-medium hover:underline"

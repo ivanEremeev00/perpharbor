@@ -33,6 +33,10 @@ async function selectMarket(coin) {
   await ready();
 }
 async function count(tab, expected) {
+  await page.waitForFunction(([tab, expected]) => {
+    const badge = document.querySelector('[data-testid="dock-tab-' + tab + '"] span:last-child');
+    return badge && Number(badge.textContent) === expected;
+  }, [tab, expected]);
   assert.match((await ui('dock-tab-' + tab).innerText()).trim(), new RegExp('\\b' + expected + '$'));
 }
 async function openPaper(side, usd) {
@@ -156,15 +160,13 @@ try {
     await ui('mobile-tab-positions').click();
     await count('positions', 1);
     await count('orders', 1);
-    assert.equal(
-      await page.evaluate(
-        () =>
-          Object.entries(localStorage).find(
-            ([key]) => key.startsWith('perpharbor.paper.v3.lighter.') && !key.endsWith('.demo'),
-          )?.[1],
-      ),
-      lighterLedger,
-    );
+    const restored = await page.evaluate(() => JSON.parse(localStorage.getItem('perpharbor.paper.v3.lighter.1')));
+    const previous = JSON.parse(lighterLedger);
+    // Risk checks can advance this watermark on a fresh public mark after reselection.
+    assert.ok((restored.accounts.live.positions.BTC.lastMarkAt ?? 0) >= (previous.accounts.live.positions.BTC.lastMarkAt ?? 0));
+    delete restored.accounts.live.positions.BTC.lastMarkAt;
+    delete previous.accounts.live.positions.BTC.lastMarkAt;
+    assert.deepEqual(restored, previous);
     await page.setViewportSize({ width: 1440, height: 1000 });
     assert.equal(await ui('brand-name-display').innerText(), 'Harbor Test');
     await ui('layout-menu-trigger').click();

@@ -1217,3 +1217,13 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     }
   });
 });
+
+it('requires exchange time on book and BBO, and distinguishes repeated trade IDs across blocks', () => {
+  const level = { px: '100', sz: '1', n: 1 };
+  expect(parseHlWsMessage({ channel: 'l2Book', data: { coin: 'BTC', levels: [[level], [level]] } }).kind).toBe('ignore');
+  expect(parseHlWsMessage({ channel: 'bbo', data: { coin: 'BTC', bbo: [level, level] } }).kind).toBe('ignore');
+  const trade = { coin: 'BTC', px: '100', sz: '1', side: 'A', tid: 77, time: 1000 };
+  const parsed = parseHlWsMessage({ channel: 'trades', data: [trade, { ...trade, time: 1001 }] });
+  expect(parsed.kind).toBe('trades');
+  if (parsed.kind === 'trades') expect(new Set(parsed.trades.map(t => t.id)).size).toBe(2);
+});

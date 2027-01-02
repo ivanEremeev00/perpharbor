@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { FeedMode, InstrumentRules, MarketTicker, TopQuote, VenueId } from '../adapters/types';
+import type { FeedMode, InstrumentRules, MarketTicker, OrderBookSnapshot, TopQuote, VenueId } from '../adapters/types';
 import { clampBuilderFeeBps } from '../config/brand.config';
 import {
   addSizeCoins,
@@ -28,7 +28,8 @@ export const STARTING_PAPER_EQUITY = 10_000;
 export const PAPER_STORAGE_KEY = 'perpharbor.paper.v2';
 const PAPER_SCHEMA_VERSION = 2;
 const LEGACY_BACKUP_KEY = 'perpharbor.paper.backup.v2';
-const unsavedAccounts = new Map<string, Record<FeedMode, PaperAccountLedger>>();
+let sharedStorageEnabled = false;
+let lockedKey: string | null = null;
 
 interface PaperScope {
   venue: VenueId;
@@ -38,12 +39,17 @@ interface PaperScope {
 
 // v2 held a shared balance with no market attribution. Split its free cash equally
 // across represented markets. Margin, fees, fills and consumed depth stay with their coin.
-function importLegacyMarket(ledger: PaperAccountLedger, coin: string): PaperAccountLedger {
+function representedCoins(ledger: PaperAccountLedger) {
   const coins = new Set([
     ...Object.keys(ledger.positions), ...ledger.openOrders.map(o => o.coin),
     ...ledger.tradeHistory.map(f => f.coin), ...Object.keys(ledger.consumedQuotes).map(k => k.slice(0, k.lastIndexOf(':'))),
   ]);
   if (!coins.size) coins.add('BTC');
+  return coins;
+}
+
+function importLegacyMarket(ledger: PaperAccountLedger, coin: string): PaperAccountLedger {
+  const coins = representedCoins(ledger);
   if (!coins.has(coin)) return makeEmptyLedger();
   return {
     cashBalance: ledger.cashBalance / coins.size,
@@ -72,6 +78,8 @@ export interface PaperPosition {
   slPrice: number | null;
   /** True when exchange markPrice crossed tpPrice while no fresh executable quote was available (P1-08) */
   pendingTpTriggered?: boolean;
+  pendingExit?: 'liquidation' | 'sl' | 'tp';
+  lastMarkAt?: number;
   openedAt: number;
 }
 
@@ -124,6 +132,7 @@ export interface PaperFill {
 }
 
 export interface ConsumedQuoteEntry {
+  /** Positive = observed level change, negative = snapshot-only nonce (no proof of replenishment). */
   revisions?: Record<string, number>;
   timestamp: number;
   byPrice: Record<string, number>;
@@ -218,6 +227,7 @@ export interface PendingLimitSelection {
 interface PersistedPaperEnvelope {
   version: number;
   accounts: Record<FeedMode, PaperAccountLedger>;
+  marketSymbol?: string;
 }
 
 const VALID_SIDES = new Set<string>(['long', 'short']);
@@ -312,6 +322,8 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
     maintenanceRate,
     tpPrice: tpValid ? rawTp : null,
     slPrice: slValid ? rawSl : null,
+    ...(r.pendingExit === 'liquidation' || r.pendingExit === 'sl' || r.pendingExit === 'tp' ? { pendingExit: r.pendingExit } : {}),
+    ...(isFinitePositive(r.lastMarkAt) ? { lastMarkAt: r.lastMarkAt } : {}),
     pendingTpTriggered: Boolean(r.pendingTpTriggered) && tpValid,
     openedAt: isFinitePositive(r.openedAt) ? r.openedAt : Date.now(),
   };
@@ -485,7 +497,7 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
       ) {
         const cleanByPrice: Record<string, number> = {};
         let entryHadBadPrice = false;
-        for (const [pKey, qty] of Object.entries(e.byPrice as Record<string, unknown>).slice(-64)) {
+        for (const [pKey, qty] of Object.entries(e.byPrice as Record<string, unknown>)) {
           const parsedPx = Number(pKey);
           if (isFinitePositive(parsedPx) && isFinitePositive(qty)) {
             cleanByPrice[priceKey(parsedPx)] = qty;
@@ -533,6 +545,11 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
   };
 }
 
+function blockedAccounts() {
+  const empty = () => ({ ...makeEmptyLedger(), cashBalance: 0 });
+  return { live: empty(), demo: empty() };
+}
+
 export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
   accounts: Record<FeedMode, PaperAccountLedger>;
   storageRecovered: boolean;
@@ -542,15 +559,13 @@ export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
     demo: makeEmptyLedger(),
   };
 
-  const unsaved = unsavedAccounts.get(scope?.storageKey ?? PAPER_STORAGE_KEY);
-  if (unsaved) return { accounts: unsaved, storageRecovered: false };
   if (typeof window === 'undefined') {
     return { accounts: defaults, storageRecovered: false };
   }
 
   try {
     let raw = window.localStorage.getItem(scope?.storageKey ?? PAPER_STORAGE_KEY);
-    const legacy = !raw && scope?.venue === 'hyperliquid';
+    const legacy = raw === null && scope?.venue === 'hyperliquid';
     if (legacy) {
       raw = window.localStorage.getItem(LEGACY_BACKUP_KEY);
       if (raw === null) {
@@ -561,16 +576,16 @@ export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
         }
       }
     }
-    if (!raw) {
+    if (raw === null) {
       return { accounts: defaults, storageRecovered: false };
     }
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { accounts: defaults, storageRecovered: true };
+      return { accounts: scope ? blockedAccounts() : defaults, storageRecovered: true };
     }
     const env = parsed as Record<string, unknown>;
     if (env.version !== PAPER_SCHEMA_VERSION || !env.accounts || typeof env.accounts !== 'object') {
-      return { accounts: defaults, storageRecovered: true };
+      return { accounts: scope ? blockedAccounts() : defaults, storageRecovered: true };
     }
 
     const rawAccounts = env.accounts as Record<string, unknown>;
@@ -585,22 +600,18 @@ export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
       storageRecovered: liveRes.recovered || demoRes.recovered,
     };
   } catch {
-    return { accounts: defaults, storageRecovered: true };
+    return { accounts: scope ? blockedAccounts() : defaults, storageRecovered: true };
   }
 }
 
 function savePaperAccounts(accounts: Record<FeedMode, PaperAccountLedger>, scope: PaperScope | null): void {
   if (typeof window === 'undefined') return;
-  try {
-    const envelope: PersistedPaperEnvelope = {
-      version: PAPER_SCHEMA_VERSION,
-      accounts,
-    };
-    window.localStorage.setItem(scope?.storageKey ?? PAPER_STORAGE_KEY, JSON.stringify(envelope));
-    unsavedAccounts.delete(scope?.storageKey ?? PAPER_STORAGE_KEY);
-  } catch {
-    unsavedAccounts.set(scope?.storageKey ?? PAPER_STORAGE_KEY, accounts);
-  }
+  const key = scope?.storageKey ?? PAPER_STORAGE_KEY;
+  if (sharedStorageEnabled && lockedKey !== key) throw Error('Paper transaction requires the account lock');
+  const envelope: PersistedPaperEnvelope = { version: PAPER_SCHEMA_VERSION, accounts,
+    ...(scope?.venue === 'lighter' ? { marketSymbol: scope.coin } : {}) };
+  window.localStorage.setItem(key, JSON.stringify(envelope));
+  if (usePaperStore.getState().storageError) usePaperStore.setState({ storageError: null });
 }
 
 function executeFillOnLedger(
@@ -955,6 +966,7 @@ function closePositionOnLedger(
     exchangeFeeBps: number;
     builderFeeBps: number;
     action: FillAction;
+    quantity?: number;
   },
 ): { next: PaperAccountLedger; result: ActionResult } {
   const { coin, exitPrice, exchangeFeeBps, builderFeeBps, action } = params;
@@ -964,20 +976,24 @@ function closePositionOnLedger(
     return { next: ledger, result: { ok: false, error: 'Invalid exit price' } };
   }
 
-  const notional = pos.sizeCoins * exitPrice;
+  const quantity = params.quantity ?? pos.sizeCoins;
+  const marginReleased = pos.margin * (quantity / pos.sizeCoins);
+  const notional = quantity * exitPrice;
   const fees = calcFeeBreakdown(notional, exchangeFeeBps, builderFeeBps);
   const settlement = settleIsolatedClose({
     side: pos.side,
-    closedSizeCoins: pos.sizeCoins,
+    closedSizeCoins: quantity,
     entryPrice: pos.entryPrice,
     exitPrice,
-    marginReleased: pos.margin,
+    marginReleased,
     exchangeFeeBps,
     builderFeeBps,
   });
 
   const nextPositions = { ...ledger.positions };
-  delete nextPositions[coin];
+  const remaining = subtractSizeCoins(pos.sizeCoins, quantity, pos.szDecimals);
+  if (!remaining) delete nextPositions[coin];
+  else nextPositions[coin] = { ...pos, sizeCoins: remaining, margin: pos.margin - marginReleased };
 
   const fill: PaperFill = {
     id: makeId('fill'),
@@ -986,7 +1002,7 @@ function closePositionOnLedger(
     action,
     orderType: 'market',
     price: exitPrice,
-    sizeCoins: pos.sizeCoins,
+    sizeCoins: quantity,
     notionalUsd: notional,
     feeUsd: fees.totalFee,
     builderFeeUsd: fees.builderFee,
@@ -1011,6 +1027,9 @@ export interface PaperState {
   scope: PaperScope | null;
   instrument: MarketTicker | undefined;
   bookTime: number;
+  depth: OrderBookSnapshot | null;
+  quote: TopQuote | null;
+  storageError: string | null;
   selectMarket: (venue: VenueId, coin: string, feed: FeedMode, instrument?: MarketTicker) => void;
   activeFeed: FeedMode;
   liveExecutionPaused: boolean;
@@ -1055,6 +1074,7 @@ export interface PaperState {
     markPrice: number,
     builderFeeBps: number,
     execQuote?: { bestBid?: number; bestAsk?: number },
+    observedAt?: number,
   ) => void;
   /** Executable quote matching for passive resting limit orders & pending TP triggers (P1-08, P1-14, P2-08) */
   processQuoteTick: (
@@ -1215,10 +1235,10 @@ function getRemainingObservedLiquidity(
   if (snapshotTs < prior.timestamp) {
     return 0;
   }
-  // Newer exchange timestamp resets liquidity for this side
-  if (revision !== undefined && prior.revisions) {
+  if (revision !== undefined) {
     // An unrelated book delta does not replenish this price.
-    if (revision !== prior.revisions[priceKey(price)]) return reportedSize;
+    const priorNonce = Math.abs(prior.revisions?.[priceKey(price)] ?? 0);
+    if (revision > priorNonce) return reportedSize;
   } else if (snapshotTs > prior.timestamp) {
     return reportedSize;
   }
@@ -1239,7 +1259,7 @@ export function remainingMarketDepth(
   return {
     effectiveQuoteTs,
     levels: levels.map(({ price, size, revision }) => ({
-      price,
+      price, revision,
       size: getRemainingObservedLiquidity(consumedQuotes, coin, quoteSide, effectiveQuoteTs, price, size, szDecimals, revision),
     })).filter((level) => level.size > 0),
   };
@@ -1275,20 +1295,15 @@ function withRecordedConsumedLiquidity(
   const pKey = priceKey(price);
   const baseByPrice: Record<string, number> =
     prior && (revision !== undefined || snapshotTs === prior.timestamp) ? { ...prior.byPrice } : {};
-  const revisions = revision === undefined ? undefined : { ...prior?.revisions, [pKey]: revision };
-  const sameLevel = revision === undefined || prior?.revisions?.[pKey] === revision;
+  const previousRevision = prior?.revisions?.[pKey] ?? 0;
+  const revisions = revision === undefined ? undefined : {
+    ...prior?.revisions,
+    [pKey]: Math.abs(revision) >= Math.abs(previousRevision) ? revision : previousRevision,
+  };
+  const sameLevel = revision === undefined || revision <= Math.abs(previousRevision);
   const prevAtPrice = sameLevel ? (baseByPrice[pKey] ?? 0) : 0;
   baseByPrice[pKey] =
     prevAtPrice > 0 ? addSizeCoins(prevAtPrice, filledCoins, szDecimals) : filledCoins;
-
-  const pKeys = Object.keys(baseByPrice);
-  if (pKeys.length > 64) {
-    const oldestPrice = pKeys[0];
-    if (oldestPrice) {
-      delete baseByPrice[oldestPrice];
-      if (revisions) delete revisions[oldestPrice];
-    }
-  }
 
   const nextMap: Record<string, ConsumedQuoteEntry> = {
     ...consumedQuotes,
@@ -1302,11 +1317,55 @@ function withRecordedConsumedLiquidity(
   return nextMap;
 }
 
-// A previously visited instrument can still display its ledger during a directory outage.
-// Only a live directory response supplies rules or enables execution.
+function sweepPosition(
+  state: PaperState, ledger: PaperAccountLedger, position: PaperPosition, builderFeeBps: number,
+  action: FillAction, marketSingleTierCap = position.singleTierMaxNotionalUsd,
+): { next: PaperAccountLedger; result: ActionResult } {
+  const { coin, szDecimals } = position;
+  const book = state.depth;
+  const reject = (error: string) => ({ next: ledger, result: { ok: false, error } });
+  if (!book || book.coin !== coin || book.timestamp !== state.bookTime) return reject('Waiting for current executable depth');
+  const sell = position.side === 'long';
+  const levels = sell ? book.bids : book.asks;
+  const quote = state.quote?.coin === coin ? state.quote : null;
+  const top = levels[0];
+  const depth = {
+    side: sell ? 'short' as const : 'long' as const,
+    topQuotePrice: quote ? (sell ? quote.bestBid : quote.bestAsk) : top?.price ?? 0,
+    topQuoteSize: quote ? (sell ? quote.bestBidSize : quote.bestAskSize) : top?.size,
+    quoteTimestamp: quote?.timestamp, bookTimestamp: book.timestamp,
+    oppositeBookLevels: levels, requestedCoins: position.sizeCoins,
+  };
+  const received = quote && ((sell ? quote.bidReceivedAt : quote.askReceivedAt) ?? quote.receivedAt);
+  if (quote && quote.timestamp >= book.timestamp && (!depth.topQuotePrice || !depth.topQuoteSize ||
+      quote.timestamp > Date.now() + 5000 || (received != null && Date.now() - received > QUOTE_EXCHANGE_FRESHNESS_MS)))
+    return reject('Waiting for executable exit depth');
+  const available = remainingMarketDepth(depth, ledger.consumedQuotes, coin, szDecimals);
+  const plan = planMarketSweep(available.levels, position.sizeCoins, szDecimals);
+  if (!plan.fills.length) return reject('No remaining executable exit depth');
+  const exchangeFeeBps = state.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS;
+  let next = ledger;
+  for (const { price, coins } of plan.fills) {
+    const fill = action === 'reverse'
+      ? executeFillOnLedger(next, { coin, side: depth.side, sizeCoins: coins, leverage: position.leverage,
+          maxLeverage: position.maxLeverage, szDecimals, singleTierMaxNotionalUsd: marketSingleTierCap,
+          rules: state.instrument?.rules, executionPrice: price, orderType: 'market', exchangeFeeBps,
+          builderFeeBps, tpPrice: null, slPrice: null, explicitAction: 'reverse', skipMinNotionalCheck: true })
+      : closePositionOnLedger(next, { coin, quantity: coins, exitPrice: price, exchangeFeeBps, builderFeeBps, action });
+    if (!fill.result.ok) return { next: ledger, result: fill.result };
+    next = { ...fill.next, consumedQuotes: withRecordedConsumedLiquidity(fill.next.consumedQuotes, coin,
+      sell ? 'bid' : 'ask', available.effectiveQuoteTs, price, coins, szDecimals,
+      available.levels.find(l => l.price === price)?.revision) };
+  }
+  return { next, result: { ok: true, filledSize: plan.sizeCoins, requestedSize: position.sizeCoins,
+    avgFillPrice: plan.notionalUsd / plan.sizeCoins, message: `Closed ${plan.sizeCoins} of ${position.sizeCoins} ${coin}` } };
+}
+
 function paperScope(venue: VenueId, coin: string, feed: FeedMode, marketId?: number): PaperScope {
   let id = encodeURIComponent(coin);
   if (venue === 'lighter' && feed === 'live') {
+    const archived = marketId === undefined && /^(.*) \[#(\d+)\]$/.exec(coin);
+    if (archived) return { venue, coin: archived[1]!, storageKey: 'perpharbor.paper.v3.lighter.' + archived[2] };
     const mapping = `perpharbor.market.lighter.id.${id}`;
     id = marketId === undefined ? `pending-${id}` : String(marketId);
     try {
@@ -1319,6 +1378,49 @@ function paperScope(venue: VenueId, coin: string, feed: FeedMode, marketId?: num
   }
   const suffix = venue === 'lighter' && feed === 'demo' ? '.demo' : '';
   return { venue, coin, storageKey: `perpharbor.paper.v3.${venue}.${id}${suffix}` };
+}
+
+export function savedPaperMarkets(venue: VenueId, feed: FeedMode, directory: Record<string, MarketTicker> = {}): string[] {
+  const coins = new Set<string>();
+  if (venue === 'hyperliquid') {
+    try {
+      const legacy = localStorage.getItem(LEGACY_BACKUP_KEY) ?? localStorage.getItem(PAPER_STORAGE_KEY);
+      if (legacy !== null) {
+        const ledger = validateLedger(JSON.parse(legacy)?.accounts?.[feed]);
+        if (!ledger.recovered) for (const coin of representedCoins(ledger.ledger)) coins.add(coin);
+      }
+    } catch { /* An unreadable legacy ledger must not hide independent v3 accounts. */ }
+  }
+  try {
+    const prefix = 'perpharbor.paper.v3.' + venue + '.';
+    const mapping = 'perpharbor.market.lighter.id.';
+    const keys = Object.keys(localStorage);
+    const symbols = new Map<string, string>();
+    if (venue === 'lighter' && feed === 'live') {
+      for (const key of keys.filter(k => k.startsWith(mapping)))
+        symbols.set(localStorage.getItem(key)!, decodeURIComponent(key.slice(mapping.length)));
+    }
+    for (const key of keys.filter(k => k.startsWith(prefix))) {
+      const suffix = key.slice(prefix.length);
+      if (venue === 'hyperliquid') coins.add(decodeURIComponent(suffix));
+      else if (feed === 'demo' && suffix.endsWith('.demo')) coins.add(decodeURIComponent(suffix.slice(0, -5)));
+      else if (feed === 'live' && /^\d+$/.test(suffix)) {
+        const coin = symbols.get(suffix);
+        if (coin && (!directory[coin] || directory[coin]?.marketId === Number(suffix))) coins.add(coin);
+        else {
+          // A symbol can be relisted under a new ID. Keep the old native ledger addressable.
+          let name = coin ?? 'Market';
+          try {
+            const saved = JSON.parse(localStorage.getItem(key)!);
+            name = saved.marketSymbol ?? Object.keys(saved.accounts.live.positions)[0] ??
+              saved.accounts.live.openOrders[0]?.coin ?? saved.accounts.live.tradeHistory[0]?.coin ?? name;
+          } catch { /* Damaged accounts remain discoverable by ID. */ }
+          coins.add(`${name} [#${suffix}]`);
+        }
+      }
+    }
+  } catch { /* The account loader reports unavailable storage. */ }
+  return [...coins].sort();
 }
 
 function executionBlocked(s: PaperState, feed: FeedMode, coin: string): boolean {
@@ -1334,7 +1436,7 @@ const bootData = loadPaperAccountsFromStorage();
 export const usePaperStore = create<PaperState>((set, get) => ({
   scope: null,
   instrument: undefined,
-  bookTime: 0,
+  bookTime: 0, depth: null, quote: null, storageError: null,
   selectMarket: (venue, coin, feed, instrument) => {
     const previous = get();
     if (previous.scope?.venue === venue && previous.scope.coin === coin && previous.activeFeed === feed &&
@@ -1348,7 +1450,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return;
     }
     const loaded = loadPaperAccountsFromStorage(scope);
-    set({ scope, instrument, bookTime: 0, pendingLimitSelection: null, activeFeed: feed,
+    set({ scope, instrument, bookTime: 0, depth: null, quote: null, storageError: null, pendingLimitSelection: null, activeFeed: feed,
       liveExecutionPaused: feed === 'live', storageRecovered: loaded.storageRecovered,
       ...projectActive(feed, loaded.accounts) });
   },
@@ -1409,7 +1511,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       ? quantizeSize(input.sizeUsd / input.executionPrice, szDecimals)
       : 0;
 
-    const rulesError = instrumentOrderError(s.instrument?.rules, requestedCoins, input.executionPrice);
+    const rulesError = instrumentOrderError(s.instrument?.rules, requestedCoins, input.executionPrice, false);
     if (rulesError) return { ok: false, error: rulesError };
 
     // Reconcile BBO quote vs L2 book snapshot (including equal-timestamp conflicts) (P1, P1-14)
@@ -1531,8 +1633,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       : `Filled ${input.side.toUpperCase()} ${input.coin} @ $${formatPrice(avgFillPrice, szDecimals, s.instrument?.rules?.priceDecimals)}`;
 
     const nextAccounts = { ...s.accounts, [feed]: working };
-    set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts, s.scope);
+    set(projectActive(s.activeFeed, nextAccounts));
     return {
       ok: true,
       message,
@@ -1560,8 +1662,6 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Enter a valid limit price' };
     }
     const requestedCoins = quantizeSize(input.sizeUsd / limitPrice, szDecimals);
-    const rulesError = instrumentOrderError(s.instrument?.rules, requestedCoins, limitPrice);
-    if (rulesError) return { ok: false, error: rulesError };
     if (requestedCoins <= 0 || !isAtLeastMinNotionalUsd(requestedCoins * limitPrice)) {
       return { ok: false, error: 'Minimum quantized order size is $1.00' };
     }
@@ -1602,6 +1702,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       freshExecutableAsk,
     );
 
+    const rulesError = instrumentOrderError(s.instrument?.rules, requestedCoins, limitPrice, !isMarketable);
+    if (rulesError) return { ok: false, error: rulesError };
     const storedTierCap: number | null =
       input.singleTierMaxNotionalUsd === null
         ? null
@@ -1724,7 +1826,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       if (remainingCoins > 0 && isAtLeastMinNotionalUsd(remainingCoins * limitPrice)) {
         const resBracket = validateBracketPrices(input.side, limitPrice, quantizedTp, quantizedSl);
         const residualUsd = remainingCoins * limitPrice;
-        if (resBracket.valid && residualUsd <= tierCap + 1e-6) {
+        if (!instrumentOrderError(s.instrument?.rules, remainingCoins, limitPrice) && resBracket.valid && residualUsd <= tierCap + 1e-6) {
           const reservedMargin = calcInitialMargin(residualUsd, leverage);
           const makerFees = calcFeeBreakdown(residualUsd, (s.instrument?.rules?.makerFeeBps ?? DEFAULT_EXCHANGE_MAKER_FEE_BPS), builderFeeBps);
           const totalReserve = reservedMargin + makerFees.totalFee;
@@ -1766,8 +1868,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       }
 
       const nextAccounts = { ...s.accounts, [feed]: working };
-      set(projectActive(s.activeFeed, nextAccounts));
       savePaperAccounts(nextAccounts, s.scope);
+      set(projectActive(s.activeFeed, nextAccounts));
 
       // Derive message strictly from committed outcome (P1-14)
       let message = 'Marketable limit filled immediately at executable quote (taker)';
@@ -1833,8 +1935,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     };
 
     const nextAccounts = { ...s.accounts, [feed]: nextLedger };
-    set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts, s.scope);
+    set(projectActive(s.activeFeed, nextAccounts));
     return { ok: true };
   },
 
@@ -1851,8 +1953,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       openOrders: ledger.openOrders.filter((o) => o.id !== orderId),
     };
     const nextAccounts = { ...s.accounts, [feed]: nextLedger };
-    set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts, s.scope);
+    set(projectActive(s.activeFeed, nextAccounts));
   },
 
   closePosition: (coin, exitPrice, builderFeeBps, action = 'close', feedArg) => {
@@ -1863,7 +1965,9 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     }
 
     const ledger = s.accounts[feed];
-    const { next, result } = closePositionOnLedger(ledger, {
+    const pos = ledger.positions[coin];
+    if (!pos) return { ok: false, error: 'No open position' };
+    const { next, result } = s.scope ? sweepPosition(s, ledger, pos, clampBuilderFeeBps(builderFeeBps), action) : closePositionOnLedger(ledger, {
       coin,
       exitPrice,
       exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
@@ -1873,8 +1977,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     if (result.ok) {
       const nextAccounts = { ...s.accounts, [feed]: next };
-      set(projectActive(s.activeFeed, nextAccounts));
       savePaperAccounts(nextAccounts, s.scope);
+      set(projectActive(s.activeFeed, nextAccounts));
     }
     return result;
   },
@@ -1893,7 +1997,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       return { ok: false, error: 'Waiting for executable market quote to reverse' };
     }
 
-    const rulesError = instrumentOrderError(s.instrument?.rules, pos.sizeCoins, openPrice);
+    const rulesError = instrumentOrderError(s.instrument?.rules, pos.sizeCoins, openPrice, false);
     if (rulesError) return { ok: false, error: rulesError };
     const safeBuilderBps = clampBuilderFeeBps(builderFeeBps);
     const oppositeSide: Side = pos.side === 'long' ? 'short' : 'long';
@@ -1902,7 +2006,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     // Atomic two-leg preflight on an isolated candidate ledger (P1-09, P1-07/P2):
     // Carries instrument's single-tier cap into leg 2; commits ZERO state on rejection!
-    const leg1 = closePositionOnLedger(ledger, {
+    const leg1 = s.scope ? sweepPosition(s, ledger, pos, safeBuilderBps, 'close') : closePositionOnLedger(ledger, {
       coin,
       exitPrice: closePrice,
       exchangeFeeBps: (s.instrument?.rules?.takerFeeBps ?? DEFAULT_EXCHANGE_TAKER_FEE_BPS),
@@ -1911,7 +2015,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     });
     if (!leg1.result.ok) return leg1.result;
 
-    const leg2 = executeFillOnLedger(leg1.next, {
+    if (s.scope && leg1.result.filledSize !== pos.sizeCoins) return { ok: false, error: 'Insufficient depth to reverse the entire position' };
+    const leg2 = s.scope ? sweepPosition(s, leg1.next, pos, safeBuilderBps, 'reverse', effectiveTierCap) : executeFillOnLedger(leg1.next, {
       rules: s.instrument?.rules,
       coin,
       side: oppositeSide,
@@ -1929,6 +2034,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       explicitAction: 'reverse',
     });
 
+    if (s.scope && leg2.result.ok && leg2.result.filledSize !== pos.sizeCoins)
+      return { ok: false, error: 'Insufficient depth for the opposite leg' };
     if (!leg2.result.ok) {
       return {
         ok: false,
@@ -1940,12 +2047,12 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     }
 
     const nextAccounts = { ...s.accounts, [feed]: leg2.next };
-    set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts, s.scope);
+    set(projectActive(s.activeFeed, nextAccounts));
     return { ok: true, message: `Reversed ${coin} to ${oppositeSide.toUpperCase()}` };
   },
 
-  processMarkTick: (feed, coin, markPrice, builderFeeBps, execQuote) => {
+  processMarkTick: (feed, coin, markPrice, builderFeeBps, execQuote, observedAt = Date.now()) => {
     const s = get();
     if (executionBlocked(s, feed, coin)) return;
     if (!isFinitePositive(markPrice)) return;
@@ -1955,6 +2062,21 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     if (!pos) return;
 
     const safeBuilderBps = clampBuilderFeeBps(builderFeeBps);
+    if (s.scope) {
+      if (observedAt < pos.openedAt || observedAt <= (pos.lastMarkAt ?? 0) ||
+          observedAt < Date.now() - QUOTE_EXCHANGE_FRESHNESS_MS || observedAt > Date.now() + 5000) return;
+      const below = (price: number) => pos.side === 'long' ? markPrice <= price : markPrice >= price;
+      const triggered = below(pos.liqPrice) ? 'liquidation' : pos.pendingExit ??
+        (pos.slPrice && below(pos.slPrice) ? 'sl' :
+          pos.tpPrice && (pos.side === 'long' ? markPrice >= pos.tpPrice : markPrice <= pos.tpPrice) ? 'tp' : undefined);
+      const marked = { ...pos, lastMarkAt: observedAt, pendingExit: triggered, pendingTpTriggered: triggered === 'tp' };
+      const candidate = { ...ledger, positions: { ...ledger.positions, [coin]: marked } };
+      const next = triggered ? sweepPosition(s, candidate, marked, safeBuilderBps, triggered).next : candidate;
+      const accounts = { ...s.accounts, [feed]: next };
+      savePaperAccounts(accounts, s.scope);
+      set(projectActive(s.activeFeed, accounts));
+      return;
+    }
     const executableExit =
       pos.side === 'long'
         ? isFinitePositive(execQuote?.bestBid)
@@ -1981,8 +2103,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       });
       if (result.ok) {
         const nextAccounts = { ...get().accounts, [feed]: next };
-        set(projectActive(get().activeFeed, nextAccounts));
         savePaperAccounts(nextAccounts, s.scope);
+        set(projectActive(get().activeFeed, nextAccounts));
       }
       return;
     }
@@ -2004,8 +2126,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         });
         if (result.ok) {
           const nextAccounts = { ...get().accounts, [feed]: next };
-          set(projectActive(get().activeFeed, nextAccounts));
           savePaperAccounts(nextAccounts, s.scope);
+          set(projectActive(get().activeFeed, nextAccounts));
         }
         return;
       }
@@ -2037,8 +2159,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           });
           if (result.ok) {
             const nextAccounts = { ...get().accounts, [feed]: next };
-            set(projectActive(get().activeFeed, nextAccounts));
             savePaperAccounts(nextAccounts, s.scope);
+            set(projectActive(get().activeFeed, nextAccounts));
           }
         } else if (!pos.pendingTpTriggered) {
           const updatedPos: PaperPosition = { ...pos, pendingTpTriggered: true };
@@ -2047,8 +2169,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
             positions: { ...ledger.positions, [coin]: updatedPos },
           };
           const nextAccounts = { ...get().accounts, [feed]: nextLedger };
-          set(projectActive(get().activeFeed, nextAccounts));
           savePaperAccounts(nextAccounts, s.scope);
+          set(projectActive(get().activeFeed, nextAccounts));
         }
       }
     }
@@ -2078,7 +2200,10 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     // 1. Execute any off-screen position whose TP was already triggered by markPx once a fresh
     // executable quote arrives on the required side (P1-08)
     const pendingPos = working.positions[coin];
-    if (pendingPos?.pendingTpTriggered) {
+    if (s.scope && pendingPos && (pendingPos.pendingExit || pendingPos.pendingTpTriggered)) {
+      const fill = sweepPosition(s, working, pendingPos, clampBuilderFeeBps(builderFeeBps), pendingPos.pendingExit ?? 'tp');
+      if (fill.result.ok) { working = fill.next; mutated = true; }
+    } else if (pendingPos?.pendingTpTriggered) {
       const exitPx = pendingPos.side === 'long' ? bestBid : bestAsk;
       const exitSize = pendingPos.side === 'long' ? bidSize : askSize;
       const hasLiquidity = typeof exitSize === 'number' ? Number.isFinite(exitSize) && exitSize > 0 : true;
@@ -2109,8 +2234,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     if (matchingLongs.length === 0 && matchingShorts.length === 0) {
       if (mutated) {
         const nextAccounts = { ...get().accounts, [feed]: working };
-        set(projectActive(get().activeFeed, nextAccounts));
         savePaperAccounts(nextAccounts, s.scope);
+        set(projectActive(get().activeFeed, nextAccounts));
       }
       return;
     }
@@ -2144,7 +2269,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
         const leftAfterFill = subtractSizeCoins(order.sizeCoins, fillCoins, order.szDecimals);
         const isExactFullFill = leftAfterFill <= 0;
-        const isUnrestableDust = !isExactFullFill && !isAtLeastMinNotionalUsd(leftAfterFill * order.limitPrice);
+        const isUnrestableDust = !isExactFullFill && (!isAtLeastMinNotionalUsd(leftAfterFill * order.limitPrice) || Boolean(instrumentOrderError(s.instrument?.rules, leftAfterFill, order.limitPrice)));
 
         const fillRatio = isExactFullFill ? 1 : Math.min(1, fillCoins / order.sizeCoins);
         const usedMargin = isExactFullFill ? order.reservedMargin : order.reservedMargin * fillRatio;
@@ -2256,16 +2381,16 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     working = { ...working, openOrders: finalOrders };
     const nextAccounts = { ...get().accounts, [feed]: working };
-    set(projectActive(get().activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts, s.scope);
+    set(projectActive(get().activeFeed, nextAccounts));
   },
 
   resetAccount: (feedArg) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
     const nextAccounts = { ...s.accounts, [feed]: makeEmptyLedger() };
-    set(projectActive(s.activeFeed, nextAccounts));
     savePaperAccounts(nextAccounts, s.scope);
+    set(projectActive(s.activeFeed, nextAccounts));
   },
 
   reloadFromStorage: () => {
@@ -2277,3 +2402,47 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     });
   },
 }));
+
+
+// All terminal actions and automatic fills enter through this boundary. The callback
+// runs synchronously under the origin-wide Web Lock, including its durable commit.
+export function connectPaperStorage() {
+  sharedStorageEnabled = true;
+  const refresh = (event: StorageEvent) => {
+    const paper = usePaperStore.getState();
+    if (event.storageArea === localStorage && (!event.key || event.key === paper.scope?.storageKey))
+      paper.reloadFromStorage();
+  };
+  window.addEventListener('storage', refresh);
+  return () => { window.removeEventListener('storage', refresh); sharedStorageEnabled = false; };
+}
+
+export async function transactPaper(operation: () => void, stillCurrent = () => true): Promise<void> {
+  const initial = usePaperStore.getState();
+  if (!sharedStorageEnabled) { operation(); return; }
+  const key = initial.scope?.storageKey;
+  if (!key) return;
+  const fail = (storageError: string) => usePaperStore.setState({ storageError });
+  if (!navigator.locks) {
+    fail('Paper changes require a browser with Web Locks on a secure connection.');
+    return;
+  }
+  try {
+    await navigator.locks.request(key, () => {
+      const current = usePaperStore.getState();
+      if (current.scope !== initial.scope || current.activeFeed !== initial.activeFeed || !stillCurrent()) return;
+      const loaded = loadPaperAccountsFromStorage(current.scope);
+      if (loaded.storageRecovered) {
+        usePaperStore.setState({ storageRecovered: true, storageError: 'Account data could not be fully read. Paper changes are blocked. The original data is retained.' });
+        return;
+      }
+      usePaperStore.setState(projectActive(current.activeFeed, loaded.accounts));
+      lockedKey = key;
+      try {
+        operation();
+      } finally { lockedKey = null; }
+    });
+  } catch {
+    fail('Paper change could not be saved to browser storage. The action was not confirmed.');
+  }
+}

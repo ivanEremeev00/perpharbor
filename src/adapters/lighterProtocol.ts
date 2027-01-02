@@ -96,12 +96,20 @@ export function applyLighterStats(market: MarketTicker, stats: Fields, timestamp
   };
 }
 
-export function parseLighterCandles(rows: unknown): CandleBar[] {
+export function isOlderLighterCandle(candidate: CandleBar, previous: CandleBar): boolean {
+  return candidate.volume < previous.volume ||
+    (candidate.lastTradeId !== undefined && previous.lastTradeId !== undefined && candidate.lastTradeId < previous.lastTradeId) ||
+    (candidate.observedAt !== undefined && previous.observedAt !== undefined && candidate.observedAt < previous.observedAt);
+}
+
+export function parseLighterCandles(rows: unknown, observedAt?: number): CandleBar[] {
   if (!Array.isArray(rows)) return [];
   const bars = new Map<number, CandleBar>();
   for (const row of rows) {
     if (!isRecord(row)) continue;
     const bar = {
+      ...(Number.isSafeInteger(row.i) ? { lastTradeId: Number(row.i) } : {}),
+      ...(observedAt !== undefined ? { observedAt } : {}),
       time: number(row.t) / 1000,
       open: number(row.o),
       high: number(row.h),
@@ -112,13 +120,15 @@ export function parseLighterCandles(rows: unknown): CandleBar[] {
     if (
       Object.values(bar).every(Number.isFinite) &&
       Number.isSafeInteger(bar.time) &&
-      bar.time > 0 &&
+      bar.time > 0 && bar.time <= Date.now() / 1000 &&
       bar.low > 0 &&
       bar.volume >= 0 &&
       bar.low <= Math.min(bar.open, bar.close) &&
       bar.high >= Math.max(bar.open, bar.close)
-    )
-      bars.set(bar.time, bar);
+    ) {
+      const previous = bars.get(bar.time);
+      if (!previous || !isOlderLighterCandle(bar, previous)) bars.set(bar.time, bar);
+    }
   }
   return [...bars.values()].sort((a, b) => a.time - b.time);
 }
@@ -176,31 +186,45 @@ function depth(side: SideLevels, ascending: boolean): OrderBookLevel[] {
     });
 }
 
+export function lighterBookMicros(frame: Fields): number {
+  const data = frame.order_book;
+  return isRecord(data) && data.last_updated_at != null
+    ? number(data.last_updated_at)
+    : number(frame.timestamp) * 1000;
+}
+
 // Keep the complete ladder internally so a deleted top level can reveal deeper liquidity.
 export class LighterBook {
   private bids: SideLevels = new Map();
   private asks: SideLevels = new Map();
   private nonce: number | null = null;
+  constructor(private readonly watermark = { nonce: -1, micros: 0 }) {}
 
   apply(coin: string, snapshot: boolean, frame: Fields): OrderBookSnapshot | null {
     const data = frame.order_book;
-    if (!isRecord(data) || typeof data.nonce !== 'number' || !Number.isSafeInteger(data.nonce))
+    if (!isRecord(data) || typeof data.nonce !== 'number' || data.nonce < 0 || !Number.isSafeInteger(data.nonce))
       throw Error('Missing book nonce');
+    if (snapshot && data.nonce < this.watermark.nonce) throw Error('Snapshot older than observed book sequence');
     if (!snapshot) {
       if (this.nonce !== null && data.nonce <= this.nonce) return null;
-      if (this.nonce === null || data.begin_nonce !== this.nonce) throw Error('Order book sequence gap');
+      if (this.nonce === null || data.begin_nonce !== this.nonce) {
+        this.watermark.nonce = Math.max(this.watermark.nonce, data.nonce);
+        throw Error('Order book sequence gap');
+      }
     } else {
-      this.bids.clear();
-      this.asks.clear();
+      if (this.nonce !== null) throw Error('Unexpected second book snapshot');
     }
-    applyLevels(this.bids, data.bids, data.nonce);
-    applyLevels(this.asks, data.asks, data.nonce);
+    const micros = lighterBookMicros(frame);
+    this.watermark.nonce = Math.max(this.watermark.nonce, data.nonce);
+    if (!Number.isSafeInteger(micros) || micros <= 0 || micros < this.watermark.micros)
+      throw Error('Invalid or regressing exchange book time');
+    // A snapshot cannot attest when an individual level last changed.
+    const revision = snapshot ? -data.nonce : data.nonce;
+    applyLevels(this.bids, data.bids, revision);
+    applyLevels(this.asks, data.asks, revision);
     this.nonce = data.nonce;
-    const timestamp =
-      data.last_updated_at != null
-        ? Math.floor(number(data.last_updated_at) / 1000)
-        : number(frame.timestamp);
-    if (!Number.isSafeInteger(timestamp) || timestamp <= 0) throw Error('Missing book time');
+    this.watermark.micros = micros;
+    const timestamp = Math.floor(micros / 1000);
     const bids = depth(this.bids, false),
       asks = depth(this.asks, true);
     const bid = bids[0]?.price ?? 0,

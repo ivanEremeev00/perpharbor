@@ -9,7 +9,7 @@ import {
   formatSize,
   formatUsd,
 } from '../engine/perpMath';
-import { usePaperStore } from '../engine/paperStore';
+import { transactPaper, usePaperStore } from '../engine/paperStore';
 import { useBrandStore } from '../store/brandStore';
 import { isExchangeTimestampFresh, QUOTE_FRESHNESS_MS, useMarketStore } from '../store/marketStore';
 
@@ -22,7 +22,7 @@ function formatTimestamp(ts: number): string {
 
 export function BottomDockPanel() {
   const [tab, setTab] = useState<DockTab>('positions');
-  const [currentMarketOnly, setCurrentMarketOnly] = useState<boolean>(false);
+  const archived = useMarketStore(s => s.status === 'archived');
   const [actionFeedback, setActionFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const venue = useMarketStore(s => s.venue);
@@ -44,19 +44,6 @@ export function BottomDockPanel() {
   const cancelOrder = usePaperStore((s) => s.cancelOrder);
 
   const allPositions = useMemo(() => Object.values(positionsMap), [positionsMap]);
-
-  const visiblePositions = useMemo(
-    () => (currentMarketOnly ? allPositions.filter((p) => p.coin === activeCoin) : allPositions),
-    [allPositions, currentMarketOnly, activeCoin],
-  );
-  const visibleOrders = useMemo(
-    () => (currentMarketOnly ? openOrders.filter((o) => o.coin === activeCoin) : openOrders),
-    [openOrders, currentMarketOnly, activeCoin],
-  );
-  const visibleHistory = useMemo(
-    () => (currentMarketOnly ? tradeHistory.filter((h) => h.coin === activeCoin) : tradeHistory),
-    [tradeHistory, currentMarketOnly, activeCoin],
-  );
 
   const totalUnrealizedPnl = useMemo(() => {
     let sum = 0;
@@ -99,7 +86,9 @@ export function BottomDockPanel() {
       className="flex h-full w-full flex-col overflow-hidden"
       style={{ backgroundColor: 'var(--bg-well)' }}
     >
-      {/* Compact Chrome Sub-Header */}
+      <p className="px-3 py-1 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+        {activeCoin} Paper · Other markets in this tab pause orders and risk checks. Missed prices are not replayed.
+      </p>
       <div
         className="flex min-h-[34px] shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1"
         style={{
@@ -142,23 +131,6 @@ export function BottomDockPanel() {
         </div>
 
         <div className="hidden items-center gap-3 font-mono-num text-[11px] sm:flex">
-          {/* Current Market filter toggle */}
-          <label
-            data-testid="dock-filter-current-market"
-            className="flex cursor-pointer items-center gap-1.5 font-sans text-[11px] select-none"
-            style={{ color: currentMarketOnly ? 'var(--text-primary)' : 'var(--text-muted)' }}
-          >
-            <input
-              type="checkbox"
-              checked={currentMarketOnly}
-              onChange={(e) => setCurrentMarketOnly(e.target.checked)}
-              className="h-3 w-3 accent-[var(--accent)]"
-            />
-            <span>{activeCoin} only</span>
-          </label>
-
-          <span className="h-3 w-px" style={{ backgroundColor: 'var(--border-hairline)' }} />
-
           <span
             className="rounded px-1.5 py-0.5 font-sans text-[10px] font-medium uppercase"
             style={{
@@ -169,7 +141,7 @@ export function BottomDockPanel() {
             {activeFeed === 'live' ? 'Live Paper' : 'Demo Paper'}
           </span>
           <span style={{ color: 'var(--text-muted)' }}>
-            Equity <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>{formatUsd(totalEquity)}</span>
+            Equity <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>{archived ? '—' : formatUsd(totalEquity)}</span>
           </span>
           <span style={{ color: 'var(--text-muted)' }}>
             uPnL{' '}
@@ -184,7 +156,7 @@ export function BottomDockPanel() {
                       : 'var(--text-secondary)',
               }}
             >
-              {formatUsd(totalUnrealizedPnl, true)}
+              {archived ? '—' : formatUsd(totalUnrealizedPnl, true)}
             </span>
           </span>
           <a
@@ -226,11 +198,11 @@ export function BottomDockPanel() {
       <div className="min-h-0 flex-1 overflow-auto">
         {tab === 'positions' && (
           <>
-            {visiblePositions.length === 0 ? (
+            {allPositions.length === 0 ? (
               <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-4 text-center">
                 <Layers className="h-[18px] w-[18px]" style={{ color: 'var(--text-muted)' }} />
                 <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  No open positions{currentMarketOnly ? ` on ${activeCoin}` : ''}
+                  No open positions
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   Place a paper Long or Short on {activeFeed === 'live' ? VENUES[venue] : 'Demo'} — zero wallet needed
@@ -257,7 +229,7 @@ export function BottomDockPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {visiblePositions.map((pos) => {
+                  {allPositions.map((pos) => {
                     const m = markets[pos.coin];
                     const mark = m?.markPrice ?? pos.entryPrice;
                     const uPnl = calcUnrealizedPnl(pos.side, pos.sizeCoins, pos.entryPrice, mark);
@@ -304,14 +276,14 @@ export function BottomDockPanel() {
                             {formatSize(pos.sizeCoins, mark, pos.szDecimals)} {pos.coin}
                           </div>
                           <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                            {formatUsd(notional)}
+                            {archived ? '—' : formatUsd(notional)}
                           </div>
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
                           ${formatPrice(pos.entryPrice, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--text-primary)' }}>
-                          ${formatPrice(mark, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
+                          {archived ? '—' : '$' + formatPrice(mark, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-right" style={{ color: 'var(--warning)' }}>
                           ${formatPrice(pos.liqPrice, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}
@@ -321,8 +293,8 @@ export function BottomDockPanel() {
                           className="font-mono-num px-2 py-1.5 text-right font-semibold"
                           style={{ color: isProfit ? 'var(--long)' : 'var(--short)' }}
                         >
-                          <div>{formatUsd(uPnl, true)}</div>
-                          <div className="text-[10px] font-normal">{formatPct(roe)}</div>
+                          <div>{archived ? '—' : formatUsd(uPnl, true)}</div>
+                          <div className="text-[10px] font-normal">{archived ? '—' : formatPct(roe)}</div>
                         </td>
                         <td className="font-mono-num px-2 py-1.5 text-[10px]">
                           {pos.tpPrice || pos.slPrice ? (
@@ -350,7 +322,7 @@ export function BottomDockPanel() {
                               disabled={isPaused || !hasExecQuote}
                               title={!hasExecQuote ? `Waiting for executable quote on ${pos.coin}` : undefined}
                               data-testid={`reverse-position-${pos.coin}`}
-                              onClick={() => {
+                              onClick={() => void transactPaper(() => {
                                 const res = reversePosition(
                                   pos.coin,
                                   closeExec,
@@ -365,7 +337,7 @@ export function BottomDockPanel() {
                                     ? (res.message ?? `Reversed ${pos.coin}`)
                                     : (res.error ?? 'Reverse failed'),
                                 });
-                              }}
+                              })}
                               className="h-6 rounded-md px-2 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
                               style={{
                                 backgroundColor: 'var(--bg-chrome)',
@@ -380,15 +352,15 @@ export function BottomDockPanel() {
                               disabled={isPaused || !hasExecQuote}
                               title={!hasExecQuote ? `Waiting for executable quote on ${pos.coin}` : undefined}
                               data-testid={`close-position-${pos.coin}`}
-                              onClick={() => {
+                              onClick={() => void transactPaper(() => {
                                 const res = closePosition(pos.coin, closeExec, builderFeeBps);
                                 setActionFeedback({
                                   kind: res.ok ? 'ok' : 'err',
                                   text: res.ok
-                                    ? `Closed ${pos.coin} @ $${formatPrice(closeExec, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}`
+                                    ? res.message ?? `Closed ${pos.coin} @ $${formatPrice(closeExec, pos.szDecimals, markets[pos.coin]?.rules?.priceDecimals)}`
                                     : (res.error ?? 'Close failed'),
                                 });
-                              }}
+                              })}
                               className="h-6 rounded-md px-2.5 text-[11px] font-medium transition-opacity hover:opacity-90 disabled:opacity-45"
                               style={{
                                 backgroundColor: 'var(--short-bg)',
@@ -410,11 +382,11 @@ export function BottomDockPanel() {
 
         {tab === 'orders' && (
           <>
-            {visibleOrders.length === 0 ? (
+            {openOrders.length === 0 ? (
               <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-4 text-center">
                 <ListOrdered className="h-[18px] w-[18px]" style={{ color: 'var(--text-muted)' }} />
                 <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  No resting limit orders{currentMarketOnly ? ` on ${activeCoin}` : ''}
+                  No resting limit orders
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   Click any Order Book price level to pre-fill a Limit order
@@ -439,7 +411,7 @@ export function BottomDockPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleOrders.map((ord) => (
+                  {openOrders.map((ord) => (
                     <tr
                       key={ord.id}
                       data-testid={`open-order-row-${ord.coin}`}
@@ -476,7 +448,7 @@ export function BottomDockPanel() {
                       <td className="px-3 py-1.5 text-right">
                         <button
                           type="button"
-                          onClick={() => cancelOrder(ord.id)}
+                          onClick={() => void transactPaper(() => cancelOrder(ord.id))}
                           className="h-6 rounded-md px-2.5 text-[11px] font-medium"
                           style={{ backgroundColor: 'var(--short-bg)', color: 'var(--short)' }}
                         >
@@ -493,11 +465,11 @@ export function BottomDockPanel() {
 
         {tab === 'history' && (
           <>
-            {visibleHistory.length === 0 ? (
+            {tradeHistory.length === 0 ? (
               <div className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-4 text-center">
                 <History className="h-[18px] w-[18px]" style={{ color: 'var(--text-muted)' }} />
                 <div className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  No paper fills yet{currentMarketOnly ? ` on ${activeCoin}` : ''}
+                  No paper fills yet
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   Executed market and limit trades appear here with fees and realized PnL
@@ -523,7 +495,7 @@ export function BottomDockPanel() {
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleHistory.map((fill) => (
+                  {tradeHistory.map((fill) => (
                     <tr
                       key={fill.id}
                       data-testid="history-row"

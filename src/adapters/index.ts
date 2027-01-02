@@ -56,7 +56,7 @@ export class MarketFeedController {
               this.retry = setTimeout(connect, 15_000);
             });
       this.activeAdapter.connect(selection.coin, selection.timeframe, callbacks);
-      this.activeAdapter.setWatchedCoins?.(this.watched);
+      this.activeAdapter?.setWatchedCoins?.(this.watched);
     };
     connect();
   }

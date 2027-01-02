@@ -27,7 +27,8 @@ export function MobileWorkspace() {
     setActiveTab('trade');
   };
 
-  const showQuickBar = activeTab === 'chart' || activeTab === 'book';
+  const archived = useMarketStore(s => s.status === 'archived');
+  const showQuickBar = !archived && (activeTab === 'chart' || activeTab === 'book');
 
   return (
     <div

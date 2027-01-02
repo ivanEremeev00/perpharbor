@@ -31,10 +31,10 @@ export function isAtLeastMinNotionalUsd(notionalUsd: number): boolean {
   return toScaledNotional(notionalUsd) >= MIN_NOTIONAL_SCALE;
 }
 
-export function instrumentOrderError(rules: InstrumentRules | undefined, size: number, price: number): string | null {
+export function instrumentOrderError(rules: InstrumentRules | undefined, size: number, price: number, maker = true): string | null {
   if (!rules) return null;
-  if (size < rules.minBase) return `Minimum base size is ${rules.minBase}`;
-  if (size * price + 1e-9 < rules.minQuote) return `Minimum order value is ${rules.minQuote} USDC`;
+  if (maker && size < rules.minBase) return `Minimum base size is ${rules.minBase}`;
+  if (maker && size * price + 1e-9 < rules.minQuote) return `Minimum order value is ${rules.minQuote} USDC`;
   if (size * price > rules.maxOrderQuote + 1e-9) return `Maximum order value is ${rules.maxOrderQuote} USDC`;
   return null;
 }
@@ -522,7 +522,7 @@ export function calcOrderPreview(input: OrderPreviewInput): OrderPreview {
   const notionalUsd = sweep?.notionalUsd ?? sizeCoins * effectivePrice;
   const previewExecPrice = sweep && sizeCoins > 0 ? notionalUsd / sizeCoins : effectivePrice;
   const meetsMinNotional = (sweep?.meetsMinimum ?? isAtLeastMinNotionalUsd(notionalUsd)) &&
-    !instrumentOrderError(input.rules, requestedCoins, coinRefPrice);
+    !instrumentOrderError(input.rules, requestedCoins, coinRefPrice, input.orderType === 'limit' && !isMarketableLimit);
 
   const exchangeBps =
     input.orderType === 'limit' && !isMarketableLimit

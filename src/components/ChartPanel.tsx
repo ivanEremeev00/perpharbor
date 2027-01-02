@@ -283,23 +283,17 @@ export function ChartPanel() {
 
     const theme = THEMES[useBrandStore.getState().themeId];
     try {
-      candleSeries.update({
-        time: latestCandle.time as UTCTimestamp,
-        open: latestCandle.open,
-        high: latestCandle.high,
-        low: latestCandle.low,
-        close: latestCandle.close,
-      });
-      volumeSeries.update({
-        time: latestCandle.time as UTCTimestamp,
-        value: latestCandle.volume,
-        color: latestCandle.close >= latestCandle.open ? theme.colors.volumeUp : theme.colors.volumeDown,
-      });
-      lastCandleTimeRef.current = latestCandle.time;
+      // React may batch a final update to the previous bar with the opening of the next.
+      for (const bar of candles.filter(c => c.time >= lastCandleTimeRef.current)) {
+        candleSeries.update({ time: bar.time as UTCTimestamp, open: bar.open, high: bar.high, low: bar.low, close: bar.close });
+        volumeSeries.update({ time: bar.time as UTCTimestamp, value: bar.volume,
+          color: bar.close >= bar.open ? theme.colors.volumeUp : theme.colors.volumeDown });
+        lastCandleTimeRef.current = bar.time;
+      }
     } catch {
       // ignore out-of-order candle update during rapid symbol switch
     }
-  }, [latestCandle]);
+  }, [candles, latestCandle]);
 
   // Sync horizontal position lines (Entry, Est. Liq, TP, SL)
   useEffect(() => {
@@ -475,7 +469,7 @@ export function ChartPanel() {
                 <span style={{ color: 'var(--text-secondary)' }}>
                   {activeBar.volume >= 1000
                     ? `${(activeBar.volume / 1000).toFixed(1)}K`
-                    : activeBar.volume.toFixed(1)}
+                    : activeBar.volume.toLocaleString('en-US', { maximumFractionDigits: 12, minimumFractionDigits: 1 })}
                 </span>
               </span>
             )}

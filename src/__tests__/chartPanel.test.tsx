@@ -1,11 +1,13 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const plotted = vi.hoisted(() => ({ update: vi.fn() }));
 
 vi.mock('lightweight-charts', () => {
   const noop = () => {};
   const series = {
     setData: noop,
-    update: noop,
+    update: plotted.update,
     applyOptions: noop,
     createPriceLine: () => ({}),
     removePriceLine: noop,
@@ -80,5 +82,21 @@ describe('ChartPanel mobile OHLCV overlay (v0.2 UI P2-4)', () => {
     expect(volEl.className).not.toContain('hidden');
     expect(deltaEl.textContent).toContain('+0.25%');
     expect(volEl.textContent).toContain('209.0');
+  });
+
+  it('plots the final previous close and volume when React batches the next bar, retaining sub-lot display precision', () => {
+    render(<ChartPanel />);
+    const initial = useMarketStore.getState().latestCandle!;
+    const final = { ...initial, close: 401, volume: 240 };
+    const next = { ...initial, time: initial.time + 900, volume: 0.001 };
+    plotted.update.mockClear();
+    act(() => {
+      useMarketStore.setState({ candles: [final], latestCandle: final });
+      useMarketStore.setState({ candles: [final, next], latestCandle: next });
+    });
+    expect(plotted.update.mock.calls.map(([bar]) => [bar.time, bar.close ?? bar.value])).toEqual([
+      [final.time, 401], [final.time, 240], [next.time, 400], [next.time, 0.001],
+    ]);
+    expect(screen.getByTestId('chart-ohlcv-volume')).toHaveTextContent('0.001');
   });
 });

@@ -104,6 +104,8 @@ export interface TradeTick {
 }
 
 export interface CandleBar {
+  lastTradeId?: number;
+  observedAt?: number;
   /** Unix timestamp in seconds */
   time: number;
   open: number;
@@ -116,6 +118,7 @@ export interface CandleBar {
 export type FeedMode = 'live' | 'demo';
 
 export type FeedConnectionStatus =
+  | 'archived'
   | 'connecting'
   | 'live'
   | 'stale'
@@ -130,7 +133,7 @@ export interface FeedCallbacks {
   onCandleError?: (reason: string | null) => void;
   onMarkets: (markets: Record<string, MarketTicker>, replace?: boolean) => void;
   /** Authoritative exchange mark prices (independent of active coin tab) */
-  onMarkPrices: (marks: Record<string, number>) => void;
+  onMarkPrices: (marks: Record<string, number>, observedAt?: number) => void;
   /** Exchange mid prices (allMids) */
   onMids: (mids: Record<string, number>) => void;
   /** Independently timestamped best bid/ask top quote */

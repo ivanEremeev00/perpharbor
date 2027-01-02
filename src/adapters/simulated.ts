@@ -289,6 +289,7 @@ export class SimulatedFeedAdapter implements MarketFeedAdapter {
         : undefined,
     );
     callbacks.onMarkets({ ...this.markets }, true);
+    if (!this.callbacks) return;
     this.emitMarketBootstrap();
 
     this.tickTimer = setInterval(() => {
