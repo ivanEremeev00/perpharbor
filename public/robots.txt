@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://terminal.tgharbor.fyi/sitemap.xml

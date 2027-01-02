@@ -58,7 +58,7 @@ const envBuilderFeeBps = readEnvBuilderFeeBps(Boolean(envBuilderAddress));
 
 export const brandConfig: BrandConfig = {
   brandName: 'PerpHarbor',
-  tagline: 'White-Label Hyperliquid & Perp DEX Terminal',
+  tagline: 'White-Label Perp DEX Trading Terminal',
   logoAccent: 'PH',
   defaultTheme: 'obsidian',
   accentColor: '#f59e0b',
