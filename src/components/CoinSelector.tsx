@@ -9,6 +9,7 @@ export function CoinSelector() {
   const venue = useMarketStore(s => s.venue);
   const feed = useMarketStore(s => s.feedMode);
   const activeCoin = useMarketStore((s) => s.activeCoin);
+  const directoryReady = useMarketStore(s => s.directoryReady);
   const markets = useMarketStore((s) => s.markets);
   const setActiveCoin = useMarketStore((s) => s.setActiveCoin);
 
@@ -54,7 +55,11 @@ export function CoinSelector() {
     });
   }, [markets, query]);
 
-  const archived = useMemo(() => open ? savedPaperMarkets(venue, feed, markets).filter(coin => !markets[coin] && coin.toUpperCase().includes(query.trim().toUpperCase())) : [], [open, venue, feed, markets, query]);
+  const saved = useMemo(() => {
+    if (!open) return [];
+    const q = query.trim().toUpperCase();
+    return savedPaperMarkets(venue, feed, markets).filter(coin => !markets[coin] && coin.toUpperCase().includes(q));
+  }, [open, venue, feed, markets, query]);
   const activeMarket = markets[activeCoin];
 
   return (
@@ -167,15 +172,15 @@ export function CoinSelector() {
                 </button>
               );
             })}
-            {archived.map(coin => (
+            {saved.map(coin => (
               <button type="button" className="flex w-full justify-between px-3 py-2 text-xs" key={coin}
                 data-testid={`coin-option-${coin}`} onClick={() => { setActiveCoin(coin); setOpen(false); setQuery(''); }}>
-                <span>{coin}</span><span>Archived Paper account</span>
+                <span>{coin}</span><span>{directoryReady ? 'Archived Paper account' : 'Saved account · awaiting directory'}</span>
               </button>
             ))}
-            {sortedMarkets.length === 0 && archived.length === 0 && (
+            {sortedMarkets.length === 0 && saved.length === 0 && (
               <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
-                No markets match &ldquo;{query}&rdquo;
+                {directoryReady ? <>No markets match &ldquo;{query}&rdquo;</> : 'Waiting for market directory'}
               </div>
             )}
           </div>

@@ -131,6 +131,9 @@ export interface FeedCallbacks {
   /** Fires when live WS quote stream goes silent past freshness threshold (P1-05) */
   onQuoteExpired?: (reason: string) => void;
   onCandleError?: (reason: string | null) => void;
+  /** The adapter is waiting for a complete directory before resuming the selected market. */
+  onDirectoryPending?: () => void;
+  /** replace=true publishes the complete directory, including removals. */
   onMarkets: (markets: Record<string, MarketTicker>, replace?: boolean) => void;
   /** Authoritative exchange mark prices (independent of active coin tab) */
   onMarkPrices: (marks: Record<string, number>, observedAt?: number) => void;

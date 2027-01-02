@@ -57,7 +57,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
   private intervalTimer?: ReturnType<typeof setTimeout>;
   private subscribedInterval?: Timeframe;
   private socket: WebSocket | null = null;
-  private retry?: ReturnType<typeof setTimeout>;
+  private marketStartTimer?: ReturnType<typeof setTimeout>;
   private directoryGeneration = 0;
   private directoryTimer?: ReturnType<typeof setTimeout>;
   private heartbeat?: ReturnType<typeof setInterval>;
@@ -128,7 +128,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       this.callbacks?.onMarkets(markets, true);
       if (signal.aborted) return;
       // The store may synchronously choose a supported coin in onMarkets.
-      if (!this.socket && !this.retry && markets[this.coin]) this.startMarket();
+      if (!this.socket && !this.marketStartTimer && markets[this.coin]) this.startMarket();
       if (generation !== this.directoryGeneration) return;
       clearTimeout(this.directoryTimer);
       this.directoryTimer = setTimeout(() => void this.loadMarkets(signal), 300_000);
@@ -178,8 +178,8 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
     this.candleSession.abort();
     this.subscribedInterval = undefined;
     this.marketSession.abort();
-    clearTimeout(this.retry);
-    this.retry = undefined;
+    clearTimeout(this.marketStartTimer);
+    this.marketStartTimer = undefined;
     clearInterval(this.heartbeat);
     const socket = this.socket;
     this.socket = null;
@@ -190,16 +190,17 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
   }
 
   private reconnect(reason: string, stale = false) {
+    const signal = this.session.signal;
     this.directoryGeneration++;
     clearTimeout(this.directoryTimer);
     this.stopSocket();
+    // Resume the selected stream only after its current rules have arrived.
+    this.markets = {};
+    this.callbacks?.onDirectoryPending?.();
     this.callbacks?.onQuoteExpired?.(reason);
     this.setStatus(stale ? 'stale' : 'reconnecting', reason);
     const delay = Math.max(serverRetryAt - Date.now(), Math.min(30_000, 1000 * 2 ** Math.min(this.attempt++, 5)));
-    this.retry = setTimeout(() => {
-      this.retry = undefined;
-      void this.loadMarkets(this.session.signal);
-    }, delay);
+    if (!signal.aborted) this.directoryTimer = setTimeout(() => void this.loadMarkets(signal), delay);
   }
 
   private startMarket() {
@@ -214,7 +215,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       this.candleSession.abort();
       clearTimeout(this.candleTimer);
       this.setStatus('reconnecting', publicWaitReason());
-      this.retry = setTimeout(() => this.startMarket(), wait);
+      this.marketStartTimer = setTimeout(() => this.startMarket(), wait);
       return;
     }
     this.startCandles();

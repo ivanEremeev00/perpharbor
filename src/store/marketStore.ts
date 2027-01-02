@@ -181,6 +181,7 @@ export interface MarketState {
   statusReason: string | null;
   activeCoin: string;
   activeTimeframe: Timeframe;
+  directoryReady: boolean;
   markets: Record<string, MarketTicker>;
   orderBook: OrderBookSnapshot | null;
   topQuote: TopQuote | null;
@@ -214,6 +215,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
   effectiveFeed: 'live',
   status: 'connecting',
   statusReason: null,
+  directoryReady: false,
   markets: {},
   orderBook: null,
   topQuote: null,
@@ -249,7 +251,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
       statusReason: targetMode === 'live' ? `Connecting to ${VENUES[venue]}` : null,
       candleVersion: s.candleVersion + 1,
       candleError: null,
-      // Replace market universe cleanly on feed switch (P1-02)
+      directoryReady: false,
       markets: {},
       orderBook: null,
       topQuote: null,
@@ -309,9 +311,14 @@ export const useMarketStore = create<MarketState>((set, get) => ({
         });
       },
 
+      onDirectoryPending: () => {
+        if (get().feedSession === nextSession) set({ directoryReady: false });
+      },
+
       onMarkets: (incoming, replace = false) => {
         if (get().feedSession !== nextSession) return;
         const cur = get();
+        const directoryReady = replace || cur.directoryReady;
         let nextMarkets: Record<string, MarketTicker>;
         if (replace) {
           nextMarkets = { ...incoming };
@@ -348,7 +355,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
           const nextKey = bufferKey(cur.venue, cur.effectiveFeed, nextCoin, cur.activeTimeframe, nextMarkets[nextCoin]?.marketId);
           const cached = cur.candleBuffers[nextKey] ?? [];
           set((s) => ({
-            markets: nextMarkets,
+            directoryReady, markets: nextMarkets,
             activeCoin: nextCoin,
             orderBook: null,
             topQuote: null,
@@ -362,7 +369,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
           remember(get());
           controller.subscribeMarket(nextCoin, cur.activeTimeframe);
         } else {
-          set({ markets: nextMarkets });
+          set({ directoryReady, markets: nextMarkets });
         }
       },
 
@@ -619,7 +626,7 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     const cur = get();
     cur.stopFeed();
     usePaperStore.getState().selectMarket(cur.venue, coin, cur.feedMode);
-    set({ status: 'archived', statusReason: null, activeCoin: coin, markets: directory,
+    set({ status: 'archived', statusReason: null, activeCoin: coin, directoryReady: true, markets: directory,
       orderBook: null, topQuote: null, quotesByCoin: {}, trades: [], candles: [], latestCandle: null,
       candleError: null, candleVersion: cur.candleVersion + 1 });
     remember(get());
@@ -629,18 +636,19 @@ export const useMarketStore = create<MarketState>((set, get) => ({
     const cur = get();
     if (coin === cur.activeCoin) return;
     // Refuse selecting an unsupported symbol once the current feed universe has loaded (P1-02)
-    if (!cur.markets[coin] && savedPaperMarkets(cur.venue, cur.feedMode, cur.markets).includes(coin)) {
-      cur.openArchive(coin, cur.markets);
+    if (cur.directoryReady && !cur.markets[coin]) {
+      if (savedPaperMarkets(cur.venue, cur.feedMode, cur.markets).includes(coin)) cur.openArchive(coin, cur.markets);
       return;
     }
-    if (Object.keys(cur.markets).length > 0 && !cur.markets[coin]) return;
     if (cur.status === 'archived') {
       cur.startFeed(undefined, { activeCoin: coin });
       return;
     }
 
     if (cur.feedMode === 'live') {
-      set({ activeCoin: coin, status: 'connecting', statusReason: null, orderBook: null, topQuote: null,
+      const awaitingDirectory = !cur.directoryReady && cur.status !== 'live';
+      set({ activeCoin: coin, status: awaitingDirectory ? cur.status : 'connecting',
+        statusReason: awaitingDirectory ? cur.statusReason : null, orderBook: null, topQuote: null,
         quotesByCoin: {}, trades: [], candles: [], latestCandle: null, candleError: null, candleVersion: cur.candleVersion + 1 });
       usePaperStore.getState().selectMarket(cur.venue, coin, cur.feedMode, cur.markets[coin]);
       remember(get());

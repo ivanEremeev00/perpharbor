@@ -54,6 +54,7 @@ function callbacks() {
   return {
     onStatus: vi.fn(),
     onQuoteExpired: vi.fn(),
+    onDirectoryPending: vi.fn(),
     onMarkets: vi.fn(),
     onMarkPrices: vi.fn(),
     onMids: vi.fn(),
@@ -376,4 +377,120 @@ it('revokes executable depth on exchange time regression until a current snapsho
     sockets[2]!.emit(frame(true, 0, 12, 59900));
     expect(cb.onTopQuote).toHaveBeenCalledTimes(2);
   } finally { adapter.disconnect(); vi.useRealTimers(); }
+});
+
+it.each([
+  { stage: 'startup', listed: true },
+  { stage: 'refresh', listed: true },
+  { stage: 'startup', listed: false },
+])('waits for the $stage directory before resolving a saved market (ETH listed = $listed)', ({ stage, listed }) => {
+  const starts = vi.spyOn(MarketFeedController.prototype, 'start').mockImplementation(() => {});
+  const subscriptions = vi.spyOn(MarketFeedController.prototype, 'subscribeMarket');
+  const stops = vi.spyOn(MarketFeedController.prototype, 'stop');
+  const markets = parseLighterMarkets(marketRows);
+  try {
+    usePaperStore.setState(usePaperStore.getInitialState(), true);
+    const paper = usePaperStore.getState();
+    paper.selectMarket('lighter', 'ETH', 'live', markets.ETH);
+    paper.resetAccount();
+    const store = useMarketStore.getState();
+    store.startFeed('live', { activeCoin: 'BTC', venue: 'lighter', activeTimeframe: '15m' });
+    const feed = starts.mock.calls[0]![3];
+    if (stage === 'refresh') {
+      feed.onMarkets({ BTC: markets.BTC! }, true);
+      expect(useMarketStore.getState().directoryReady).toBe(true);
+      feed.onDirectoryPending!();
+    }
+    feed.onStatus('reconnecting', 'HTTP 429');
+    feed.onMarkets({ BTC: markets.BTC! }); // A partial update cannot establish which symbols are missing.
+    store.setActiveCoin('ETH');
+    expect(useMarketStore.getState()).toMatchObject({
+      activeCoin: 'ETH', directoryReady: false, status: 'reconnecting', statusReason: 'HTTP 429',
+    });
+    expect(subscriptions).toHaveBeenCalledWith('ETH', '15m');
+    expect(stops).not.toHaveBeenCalled();
+    expect(usePaperStore.getState().liveExecutionPaused).toBe(true);
+    feed.onMarkets(listed ? markets : { BTC: markets.BTC! }, true);
+    expect(useMarketStore.getState().directoryReady).toBe(true);
+    if (listed) {
+      expect(stops).not.toHaveBeenCalled();
+      expect(usePaperStore.getState().liveExecutionPaused).toBe(true);
+      feed.onOrderBook(new LighterBook().apply('ETH', true, frame(true, 0, 5, 60000, 0))!);
+      expect(useMarketStore.getState().status).toBe('live');
+      expect(usePaperStore.getState().liveExecutionPaused).toBe(false);
+    } else {
+      expect(useMarketStore.getState().status).toBe('archived');
+      expect(stops).toHaveBeenCalledOnce();
+      expect(usePaperStore.getState().liveExecutionPaused).toBe(true);
+    }
+  } finally {
+    useMarketStore.getState().stopFeed();
+    stops.mockRestore(); subscriptions.mockRestore(); starts.mockRestore();
+  }
+});
+
+it('recovers the directory before opening the selected book and keeps refreshing its rules every five minutes', async () => {
+  vi.useFakeTimers();
+  const cb = callbacks();
+  const sockets: Socket[] = [];
+  const requests: number[] = [];
+  const started = Date.now();
+  const adapter = new LighterPublicAdapter(async url => {
+    if (!String(url).includes('orderBookDetails')) return Response.json({ code: 200, r: '15m', c: [
+      { t: Math.floor(Date.now() / 900000) * 900000, o: 100, c: 100, h: 101, l: 99, v: 1 },
+    ] });
+    requests.push(Date.now() - started);
+    if (requests.length === 2) return new Response(null, { status: 429, headers: { 'Retry-After': '4' } });
+    const minQuote = requests.length === 1 ? '10' : String((requests.length - 2) * 250);
+    return Response.json({ ...marketRows, order_book_details: marketRows.order_book_details.map(m => ({
+      ...m, min_quote_amount: m.symbol === 'ETH' ? minQuote : m.min_quote_amount,
+    })) });
+  }, () => {
+    const socket = new Socket();
+    sockets.push(socket);
+    return socket as unknown as WebSocket;
+  });
+  // Keep the book fresh across the real five-minute schedule on virtual time.
+  let id = 1, nonce = 0;
+  const heartbeat = setInterval(() => {
+    const socket = sockets.at(-1);
+    if (socket?.readyState !== 1) return;
+    const previous = nonce;
+    nonce += 1;
+    socket.emit(frame(previous === 0, previous, nonce, 60000, id));
+  }, 5000);
+  try {
+    adapter.connect('BTC', '15m', cb);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(requests).toEqual([0, 300_000]);
+    expect(cb.onDirectoryPending).toHaveBeenCalledOnce();
+    expect(cb.onStatus.mock.lastCall?.[1]).toMatch(/429/);
+    adapter.subscribeMarket('ETH', '15m');
+    adapter.subscribeMarket('BTC', '1m');
+    adapter.subscribeMarket('ETH', '15m');
+    id = 0;
+    nonce = 0;
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(sockets).toHaveLength(1);
+    expect(cb.onMarkets.mock.lastCall?.[0].ETH.rules.minQuote).toBe(10);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests).toEqual([0, 300_000, 304_000]);
+    expect(cb.onMarkets.mock.lastCall?.[0].ETH.rules.minQuote).toBe(250);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.onopen!();
+    expect(sockets[1]!.sent.map(raw => JSON.parse(raw).channel)).toContain('order_book/0');
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(requests).toEqual([0, 300_000, 304_000, 604_000]);
+    expect(cb.onMarkets.mock.lastCall?.[0].ETH.rules.minQuote).toBe(500);
+    expect(cb.onOrderBook.mock.lastCall?.[0].coin).toBe('ETH');
+    expect(cb.onStatus.mock.lastCall?.[0]).toBe('live');
+    expect(sockets).toHaveLength(2);
+    adapter.disconnect();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(requests).toHaveLength(4);
+  } finally {
+    clearInterval(heartbeat);
+    adapter.disconnect();
+    vi.useRealTimers();
+  }
 });

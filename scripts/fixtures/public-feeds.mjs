@@ -7,8 +7,12 @@ const btc = {
   daily_price_change: 0, daily_quote_token_volume: 100, open_interest_usd: 100,
 };
 
+export function lighterDirectory(includeEth = false) {
+  return includeEth ? [btc, { ...btc, market_id: 0, symbol: 'ETH' }] : [btc];
+}
+
 export async function installFeeds(context, venue, legacy, includeEth = false) {
-  const markets = includeEth ? [btc, { ...btc, market_id: 0, symbol: 'ETH' }] : [btc];
+  const markets = lighterDirectory(includeEth);
   await context.addInitScript(({ legacy, venue }) => {
     if (!localStorage.getItem('perpharbor.market.selection.v1')) {
       localStorage.setItem('perpharbor.market.selection.v1', JSON.stringify({
@@ -46,10 +50,10 @@ export async function terminal(context, venue, pageErrors) {
     await until(() => messages.slice(since).some(m => m.ws === sockets.at(-1) && ((m.channel === channel && m.type === 'subscribe') ||
       (m.subscription?.type === channel && m.method === 'subscribe'))));
   }
-  const book = (nonce, begin, bids, asks, timestamp = Date.now()) => {
+  const book = (nonce, begin, bids, asks, timestamp = Date.now(), marketId = 1) => {
     const levels = rows => rows.map(([p, q]) => ({ price: String(p), size: String(q) }));
     sockets.at(-1).send(JSON.stringify({ type: (begin === null ? 'subscribed' : 'update') + '/order_book',
-      channel: 'order_book:1', timestamp, order_book: { nonce, begin_nonce: begin ?? 0, last_updated_at: timestamp * 1000,
+      channel: 'order_book:' + marketId, timestamp, order_book: { nonce, begin_nonce: begin ?? 0, last_updated_at: timestamp * 1000,
         bids: levels(bids), asks: levels(asks) } }));
   };
   const send = frame => sockets.at(-1).send(JSON.stringify(frame));

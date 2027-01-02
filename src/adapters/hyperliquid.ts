@@ -504,7 +504,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     // Refresh metaAndAssetCtxs periodically so ALL coins have fresh markPx independent of active tab (P1-06)
     this.metaRefreshTimer = setInterval(() => {
       if (!this.disposed && currentSession === this.sessionId) {
-        void this.fetchMeta(currentSession, false);
+        void this.fetchMeta(currentSession);
       }
     }, this.metaRefreshIntervalMs);
   }
@@ -652,7 +652,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private async bootstrapRest(session: number, coin: string, timeframe: Timeframe): Promise<void> {
     // Run metadata and initial candles in parallel with independent cancellation tokens (P1-04)
     const [okMeta, okCandles] = await Promise.all([
-      this.fetchMeta(session, true),
+      this.fetchMeta(session),
       this.fetchCandles(session, coin, timeframe),
     ]);
 
@@ -667,7 +667,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     }
   }
 
-  private async fetchMeta(session: number, replaceUniverse: boolean): Promise<boolean> {
+  private async fetchMeta(session: number): Promise<boolean> {
     if (this.disposed || session !== this.sessionId) return false;
     const gen = ++this.metaGen;
     const requestedAt = Date.now();
@@ -695,7 +695,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
             marks[k] = m.markPrice;
           }
         }
-        this.callbacks.onMarkets(markets, directoryChanged || (replaceUniverse && !this.hasReceivedMeta));
+        this.callbacks.onMarkets(markets, directoryChanged || !this.hasReceivedMeta);
         this.hasReceivedMeta = true;
         if (Object.keys(marks).length) this.callbacks?.onMarkPrices(marks, requestedAt);
         return true;
@@ -862,7 +862,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       // On reconnect, backfill any missed candles & fresh mark prices (P2-07)
       if (this.hasConnectedBefore) {
         void this.fetchCandles(session, this.activeCoin, this.activeTimeframe);
-        void this.fetchMeta(session, false);
+        void this.fetchMeta(session);
       }
       this.hasConnectedBefore = true;
 
