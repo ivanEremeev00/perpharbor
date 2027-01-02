@@ -330,6 +330,7 @@ export function BottomDockPanel() {
                                   builderFeeBps,
                                   undefined,
                                   markets[pos.coin]?.singleTierMaxNotionalUsd,
+                                  pos,
                                 );
                                 setActionFeedback({
                                   kind: res.ok ? 'ok' : 'err',
@@ -353,7 +354,7 @@ export function BottomDockPanel() {
                               title={!hasExecQuote ? `Waiting for executable quote on ${pos.coin}` : undefined}
                               data-testid={`close-position-${pos.coin}`}
                               onClick={() => void transactPaper(() => {
-                                const res = closePosition(pos.coin, closeExec, builderFeeBps);
+                                const res = closePosition(pos.coin, closeExec, builderFeeBps, 'close', undefined, pos);
                                 setActionFeedback({
                                   kind: res.ok ? 'ok' : 'err',
                                   text: res.ok

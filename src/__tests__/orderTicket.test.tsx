@@ -63,7 +63,9 @@ function setupDogeAsks(topAsk: number) {
 }
 
 describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1-05, P2-05)', () => {
+  let quoteTime = 0;
   beforeEach(() => {
+    quoteTime = Date.now();
     window.localStorage.clear();
     usePaperStore.getState().setLiveExecutionPaused(false);
     usePaperStore.getState().resetAccount('live');
@@ -115,7 +117,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
       midPrice: 98,
       spread: 0,
       spreadPct: 0,
-      timestamp: 2000,
+      timestamp: quoteTime,
       receivedAt: Date.now(),
       bidReceivedAt: Date.now(),
       askReceivedAt: 0,
@@ -151,7 +153,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
         spread: 1,
         spreadPct: 1,
         midPrice: 99.5,
-        timestamp: 1000,
+        timestamp: quoteTime - 1000,
       },
       topQuote: withdrawnAskQuote,
       quotesByCoin: { BTC: withdrawnAskQuote },
@@ -178,7 +180,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
       midPrice: 101,
       spread: 0,
       spreadPct: 0,
-      timestamp: 3000,
+      timestamp: quoteTime + 1000,
       receivedAt: Date.now(),
       bidReceivedAt: 0,
       askReceivedAt: Date.now(),
@@ -207,7 +209,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
       midPrice: 109.995,
       spread: 0.01,
       spreadPct: 0.009,
-      timestamp: 2000,
+      timestamp: quoteTime,
       receivedAt: Date.now(),
     };
     useMarketStore.setState({
@@ -240,7 +242,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
         spread: 0.01,
         spreadPct: 0.009,
         midPrice: 109.995,
-        timestamp: 2000,
+        timestamp: quoteTime,
       },
       topQuote: quote,
       quotesByCoin: { BTC: quote },
@@ -260,8 +262,8 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
       executableBid: 109.99,
       executableAsk: 110,
       executableAskSize: 10_000,
-      quoteTimestamp: 2000,
-      bookTimestamp: 2000,
+      quoteTimestamp: quoteTime,
+      bookTimestamp: quoteTime,
     });
     expect(open.ok).toBe(true);
     expect(usePaperStore.getState().cashBalance).toBeLessThan(1);
@@ -290,7 +292,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
       midPrice: 109.95,
       spread: 0.1,
       spreadPct: 0.09,
-      timestamp: 2000,
+      timestamp: quoteTime,
       receivedAt: Date.now(),
     };
     useMarketStore.setState({
@@ -323,7 +325,7 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
         spread: 0.1,
         spreadPct: 0.09,
         midPrice: 109.95,
-        timestamp: 2000,
+        timestamp: quoteTime,
       },
       topQuote: quote,
       quotesByCoin: { BTC: quote },
@@ -342,8 +344,8 @@ describe('OrderTicketPanel executable quote gating & low-cash 100% reduction (P1
       executableBid: 109.9,
       executableAsk: 110,
       executableBidSize: 10_000,
-      quoteTimestamp: 2000,
-      bookTimestamp: 2000,
+      quoteTimestamp: quoteTime,
+      bookTimestamp: quoteTime,
     });
     expect(open.ok).toBe(true);
     expect(usePaperStore.getState().cashBalance).toBeLessThan(1);

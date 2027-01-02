@@ -1,3 +1,5 @@
+import { isExchangeTimestampFresh } from './feedTime';
+import { FeedCheckpoints } from './checkpoints';
 import {
   TIMEFRAME_SECONDS,
   type CandleBar,
@@ -346,6 +348,7 @@ export function parseHlWsMessage(raw: unknown): ParsedHlWsMessage {
 }
 
 export interface HyperliquidAdapterOptions {
+  checkpoints?: FeedCheckpoints;
   infoUrl?: string;
   wsUrl?: string;
   maxReconnectAttempts?: number;
@@ -357,6 +360,49 @@ export interface HyperliquidAdapterOptions {
   onFatalFallback?: (reason: string) => void;
   fetchImpl?: typeof fetch;
   webSocketFactory?: (url: string) => WebSocket;
+}
+
+type WsStats = Extract<ParsedHlWsMessage, { kind: 'activeAssetCtx' }>;
+
+function withWsStats(market: MarketTicker, ctx: WsStats, at: number): MarketTicker {
+  return {
+    ...market,
+    statsTimestamp: at,
+    markPrice: ctx.markPrice,
+    midPrice: ctx.midPrice,
+    prevDayPrice: ctx.prevDayPrice,
+    change24hPct: ctx.prevDayPrice > 0
+      ? 100 * (ctx.markPrice - ctx.prevDayPrice) / ctx.prevDayPrice : market.change24hPct,
+    fundingRate: ctx.fundingRate,
+    openInterestUsd: ctx.openInterestUsd,
+    volume24hUsd: ctx.volume24hUsd,
+  };
+}
+
+// A truncated L2 snapshot proves a withdrawal only inside its visible price range.
+class VisibleLevels {
+  private present = new Map<number, number>();
+  private withdrawn = new Set<number>();
+
+  revision(price: number, time: number) {
+    return this.present.get(price) ?? -time;
+  }
+
+  observe(levels: OrderBookLevel[], time: number, bid: boolean) {
+    const boundary = levels.at(-1)?.price;
+    const next = new Map<number, number>();
+    for (const level of levels) {
+      level.revision = this.withdrawn.delete(level.price) ? time : this.revision(level.price, time);
+      next.set(level.price, level.revision);
+    }
+    for (const price of this.present.keys()) {
+      if (!next.has(price) && (boundary === undefined || (bid ? price >= boundary : price <= boundary))) {
+        this.withdrawn.add(price);
+        if (this.withdrawn.size > 512) this.withdrawn.delete(this.withdrawn.values().next().value!);
+      }
+    }
+    this.present = next;
+  }
 }
 
 export class HyperliquidPublicAdapter implements MarketFeedAdapter {
@@ -406,6 +452,11 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private candleGen = 0;
   private candleAbort: AbortController | null = null;
 
+  private readonly checkpoints: FeedCheckpoints;
+  private firstBookFloor = 0;
+  private wsStats = new Map<string, { at: number; ctx: WsStats }>();
+  private bidLevels = new VisibleLevels();
+  private askLevels = new VisibleLevels();
   private disposed = true;
   private hasReceivedAnyLiveData = false;
   private hasConnectedBefore = false;
@@ -413,6 +464,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private marketsCache: Record<string, MarketTicker> = {};
 
   constructor(options?: HyperliquidAdapterOptions) {
+    this.checkpoints = options?.checkpoints ?? new FeedCheckpoints();
     this.infoUrl = options?.infoUrl ?? HYPERLIQUID_INFO_URL;
     this.wsUrl = options?.wsUrl ?? HYPERLIQUID_WS_URL;
     this.maxReconnectAttempts = options?.maxReconnectAttempts ?? 3;
@@ -438,6 +490,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.hasConnectedBefore = false;
     this.hasReceivedMeta = false;
     this.marketsCache = {};
+    this.wsStats.clear();
     this.subscribedBboCoins.clear();
     this.maxQuoteExchangeTsByCoin.clear();
     this.maxExplicitBboTsByCoin.clear();
@@ -456,6 +509,12 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     }, this.metaRefreshIntervalMs);
   }
 
+  private resetBook(coin: string) {
+    this.firstBookFloor = Math.max(this.checkpoints.read('hl.book.' + coin), this.checkpoints.read('hl.bbo.' + coin));
+    this.bidLevels = new VisibleLevels();
+    this.askLevels = new VisibleLevels();
+  }
+
   subscribeMarket(coin: string, timeframe: Timeframe): void {
     if (this.disposed) return;
     const prevCoin = this.activeCoin;
@@ -464,6 +523,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     this.activeTimeframe = timeframe;
 
     if (prevCoin !== coin) {
+      this.resetBook(coin);
       // Require fresh observed executable quote for the newly selected symbol (P1-05)
       this.lastExecutableQuoteAt = 0;
       this.quoteWindowStartAt = Date.now();
@@ -610,6 +670,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   private async fetchMeta(session: number, replaceUniverse: boolean): Promise<boolean> {
     if (this.disposed || session !== this.sessionId) return false;
     const gen = ++this.metaGen;
+    const requestedAt = Date.now();
     this.metaAbort?.abort();
     const controller = new AbortController();
     this.metaAbort = controller;
@@ -626,11 +687,17 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
         this.marketsCache = markets;
         const marks: Record<string, number> = {};
         for (const [k, m] of Object.entries(markets)) {
-          marks[k] = m.markPrice;
+          const ws = this.wsStats.get(k);
+          if (ws && (ws.at >= requestedAt || Date.now() - ws.at <= this.wsStaleTimeoutMs)) {
+            markets[k] = withWsStats(m, ws.ctx, ws.at);
+          } else {
+            m.statsTimestamp = requestedAt;
+            marks[k] = m.markPrice;
+          }
         }
         this.callbacks.onMarkets(markets, directoryChanged || (replaceUniverse && !this.hasReceivedMeta));
         this.hasReceivedMeta = true;
-        this.callbacks?.onMarkPrices(marks);
+        if (Object.keys(marks).length) this.callbacks?.onMarkPrices(marks, requestedAt);
         return true;
       }
       return false;
@@ -691,6 +758,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
   }
 
   private openSocket(session: number): void {
+    this.resetBook(this.activeCoin);
     if (this.disposed || session !== this.sessionId) return;
 
     // Clear any leftover timers before opening a new socket
@@ -716,7 +784,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
     const socketId = ++this.socketSeq;
     this.activeSocketId = socketId;
     let terminated = false;
-    let receivedExecutableQuoteOnSocket = false;
+
 
     const terminateSocket = (reason: string) => {
       if (terminated || this.disposed || session !== this.sessionId || socketId !== this.activeSocketId) {
@@ -830,25 +898,21 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       }
       const parsed = parseHlWsMessage(event.data);
       if (parsed.kind === 'ignore') return;
-
-      const isObservationFresh = (exchangeTs: number, nowMs: number): boolean => {
-        if (!Number.isFinite(exchangeTs) || exchangeTs <= 0) return true;
-        if (nowMs >= 1_000_000_000_000 && exchangeTs < 100_000_000_000) return true;
-        return nowMs - exchangeTs <= this.wsStaleTimeoutMs;
-      };
+      const exchangeTime = parsed.kind === 'bbo' ? parsed.quote.timestamp :
+        parsed.kind === 'l2Book' ? parsed.book.timestamp : undefined;
+      if (exchangeTime !== undefined && !isExchangeTimestampFresh(exchangeTime, Date.now(), this.wsStaleTimeoutMs)) return;
 
       const markQuoteFreshIfActive = (quoteCoin: string, quote: TopQuote, source: 'bbo' | 'l2') => {
         const nowMs = Date.now();
-        const obsFresh = isObservationFresh(quote.timestamp, nowMs);
         const hasExecutableSide = quote.bestBid > 0 || quote.bestAsk > 0;
 
         // Transition to 'live' BEFORE dispatching the first fresh quote so persisted resting orders
         // after reload match on the very first eligible ask/bid frame (P1-14 Fix A).
         // Delayed quotes (exchangeTs > wsStaleTimeoutMs old) or empty [null, null] withdrawals never mark live (P1-05, P1-08).
-        if (quoteCoin === this.activeCoin && hasExecutableSide && obsFresh) {
+        if (quoteCoin === this.activeCoin && hasExecutableSide) {
+          const firstQuote = this.lastExecutableQuoteAt === 0;
           this.lastExecutableQuoteAt = nowMs;
-          if (!receivedExecutableQuoteOnSocket) {
-            receivedExecutableQuoteOnSocket = true;
+          if (firstQuote) {
             this.hasReceivedAnyLiveData = true;
             this.reconnectAttempts = 0;
             this.callbacks?.onStatus('live');
@@ -870,8 +934,8 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
             ...quote,
             source,
             receivedAt: nowMs,
-            bidReceivedAt: quote.bestBid > 0 && obsFresh ? nowMs : 0,
-            askReceivedAt: quote.bestAsk > 0 && obsFresh ? nowMs : 0,
+            bidReceivedAt: quote.bestBid > 0 ? nowMs : 0,
+            askReceivedAt: quote.bestAsk > 0 ? nowMs : 0,
           });
         }
       };
@@ -879,28 +943,29 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
       if (parsed.kind === 'allMids') {
         this.callbacks.onMids(parsed.mids);
       } else if (parsed.kind === 'activeAssetCtx') {
-        this.callbacks.onMarkPrices({ [parsed.coin]: parsed.markPrice });
+        if (parsed.coin !== this.activeCoin && !this.watchedCoins.has(parsed.coin)) return;
+        const observedAt = Date.now();
+        this.wsStats.set(parsed.coin, { at: observedAt, ctx: parsed });
+        this.callbacks.onMarkPrices({ [parsed.coin]: parsed.markPrice }, observedAt);
         const prev = this.marketsCache[parsed.coin];
         if (prev) {
-          const change24hPct =
-            parsed.prevDayPrice > 0
-              ? ((parsed.markPrice - parsed.prevDayPrice) / parsed.prevDayPrice) * 100
-              : prev.change24hPct;
-          const updated: MarketTicker = {
-            ...prev,
-            markPrice: parsed.markPrice,
-            midPrice: parsed.midPrice,
-            prevDayPrice: parsed.prevDayPrice,
-            change24hPct,
-            fundingRate: parsed.fundingRate,
-            openInterestUsd: parsed.openInterestUsd,
-            volume24hUsd: parsed.volume24hUsd,
-          };
+          const updated = withWsStats(prev, parsed, observedAt);
           this.marketsCache[parsed.coin] = updated;
           this.callbacks.onMarkets({ [parsed.coin]: updated }, false);
         }
       } else if (parsed.kind === 'l2Book') {
         if (parsed.book.coin === this.activeCoin) {
+          const key = 'hl.book.' + parsed.book.coin;
+          if (parsed.book.timestamp <= this.firstBookFloor || parsed.book.timestamp < this.checkpoints.read(key)) return;
+          this.checkpoints.advance(key, parsed.book.timestamp);
+          if (parsed.book.timestamp >= this.checkpoints.read('hl.bbo.' + parsed.book.coin)) {
+            this.bidLevels.observe(parsed.book.bids, parsed.book.timestamp, true);
+            this.askLevels.observe(parsed.book.asks, parsed.book.timestamp, false);
+          } else {
+            // Keep the delayed ladder for display without inferring replenishment behind a newer BBO.
+            for (const level of parsed.book.bids) level.revision = this.bidLevels.revision(level.price, parsed.book.timestamp);
+            for (const level of parsed.book.asks) level.revision = this.askLevels.revision(level.price, parsed.book.timestamp);
+          }
           // Keep full L2 ladder authoritative (P1-03)
           this.callbacks.onOrderBook(parsed.book);
           const bestBid = parsed.book.bids[0]?.price ?? 0;
@@ -910,6 +975,7 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
               parsed.book.coin,
               {
                 coin: parsed.book.coin,
+                bidRevision: parsed.book.bids[0]?.revision, askRevision: parsed.book.asks[0]?.revision,
                 bestBid,
                 bestBidSize: parsed.book.bids[0]?.size ?? 0,
                 bestAsk,
@@ -927,7 +993,14 @@ export class HyperliquidPublicAdapter implements MarketFeedAdapter {
         if (parsed.quote.coin === this.activeCoin || this.watchedCoins.has(parsed.quote.coin)) {
           // BBO updates ONLY the separately timestamped top quote; never prunes L2 depth (P1-03)
           // Also delivers executable quotes for off-screen watched positions (P1-08)
-          markQuoteFreshIfActive(parsed.quote.coin, parsed.quote, 'bbo');
+          const prefix = parsed.quote.coin;
+          if (prefix === this.activeCoin && parsed.quote.timestamp <= this.firstBookFloor) return;
+          if (parsed.quote.timestamp < Math.max(this.checkpoints.read('hl.bbo.' + prefix), this.checkpoints.read('hl.book.' + prefix))) return;
+          this.checkpoints.advance('hl.bbo.' + prefix, parsed.quote.timestamp);
+          markQuoteFreshIfActive(prefix, { ...parsed.quote,
+            bidRevision: prefix === this.activeCoin ? this.bidLevels.revision(parsed.quote.bestBid, parsed.quote.timestamp) : -parsed.quote.timestamp,
+            askRevision: prefix === this.activeCoin ? this.askLevels.revision(parsed.quote.bestAsk, parsed.quote.timestamp) : -parsed.quote.timestamp,
+          }, 'bbo');
         }
       } else if (parsed.kind === 'trades') {
         const filtered = parsed.trades.filter((t) => t.coin === this.activeCoin);

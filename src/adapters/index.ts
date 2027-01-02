@@ -1,3 +1,4 @@
+import { browserFeedCheckpoints } from './checkpoints';
 import { HyperliquidPublicAdapter, type HyperliquidAdapterOptions } from './hyperliquid';
 import { LighterPublicAdapter } from './lighter';
 import { SimulatedFeedAdapter } from './simulated';
@@ -27,10 +28,11 @@ export class MarketFeedController {
   private readonly factories: Record<VenueId, (offline: (reason: string) => void) => MarketFeedAdapter>;
 
   constructor(options?: FeedControllerOptions) {
+    const checkpoints = options?.liveOptions?.checkpoints ?? browserFeedCheckpoints();
     this.factories = {
       hyperliquid: (offline) =>
-        new HyperliquidPublicAdapter({ ...options?.liveOptions, onFatalFallback: offline }),
-      lighter: () => new LighterPublicAdapter(),
+        new HyperliquidPublicAdapter({ ...options?.liveOptions, checkpoints, onFatalFallback: offline }),
+      lighter: () => new LighterPublicAdapter(undefined, undefined, checkpoints),
     };
   }
 

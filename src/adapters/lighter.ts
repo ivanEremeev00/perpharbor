@@ -1,3 +1,5 @@
+import { isExchangeTimestampFresh } from './feedTime';
+import { FeedCheckpoints } from './checkpoints';
 import {
   applyLighterStats,
   isRecord,
@@ -34,6 +36,12 @@ function reservePublicRead(): number {
   return 0;
 }
 
+function publicWaitReason() {
+  return serverRetryAt > Date.now()
+    ? `Lighter HTTP 429. Public reads resume at ${new Date(serverRetryAt).toISOString()}`
+    : 'Waiting for the Lighter public request budget';
+}
+
 export class LighterPublicAdapter implements MarketFeedAdapter {
   readonly id = 'lighter';
   readonly label = 'Lighter';
@@ -44,8 +52,8 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
   private session = new AbortController();
   private marketSession = new AbortController();
   private candleSession = new AbortController();
-  private bookWatermarks = new Map<number, { nonce: number; micros: number }>();
-  private statsTime = new Map<number, number>();
+
+  private wsStats = new Map<number, { data: Record<string, unknown>; at: number }>();
   private intervalTimer?: ReturnType<typeof setTimeout>;
   private subscribedInterval?: Timeframe;
   private socket: WebSocket | null = null;
@@ -60,10 +68,12 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
   constructor(
     private readonly request: typeof fetch = (...args) => globalThis.fetch(...args),
     private readonly openSocket: (url: string) => WebSocket = (url) => new WebSocket(url),
+    private readonly checkpoints = new FeedCheckpoints(),
   ) {}
 
   connect(coin: string, timeframe: Timeframe, callbacks: FeedCallbacks) {
     this.disconnect();
+    serverRetryAt = Math.max(serverRetryAt, this.checkpoints.read('lighter.retryAt'));
     this.callbacks = callbacks;
     this.coin = coin;
     this.timeframe = timeframe;
@@ -80,7 +90,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
 
   private async get(path: string, signal: AbortSignal): Promise<unknown> {
     const delay = reservePublicRead();
-    if (delay) throw Error('Waiting for Lighter public request budget');
+    if (delay) throw Error(publicWaitReason());
     const response = await this.request(REST + path, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
       credentials: 'omit',
@@ -89,7 +99,8 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       const header = response.headers.get('Retry-After');
       const seconds = Number(header);
       const resume = seconds > 0 ? Date.now() + seconds * 1000 : Date.parse(header ?? '');
-      serverRetryAt = Number.isFinite(resume) && resume > Date.now() ? resume : Date.now() + 60_000;
+      serverRetryAt = Math.max(serverRetryAt, Number.isFinite(resume) && resume > Date.now() ? resume : Date.now() + 60_000);
+      this.checkpoints.advance('lighter.retryAt', serverRetryAt);
     }
     if (!response.ok) throw Error(`Lighter HTTP ${response.status}`);
     return response.json();
@@ -97,6 +108,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
 
   private async loadMarkets(signal: AbortSignal) {
     const generation = ++this.directoryGeneration;
+    const requestedAt = Date.now();
     try {
       const markets = parseLighterMarkets(await this.get('orderBookDetails?filter=perp', signal));
       if (signal.aborted || generation !== this.directoryGeneration) return;
@@ -106,6 +118,11 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
         this.stopSocket();
         this.callbacks?.onQuoteExpired?.('Lighter market directory changed');
         this.setStatus('connecting');
+      }
+      for (const [coin, ticker] of Object.entries(markets)) {
+        const ws = this.wsStats.get(ticker.marketId!);
+        ticker.statsTimestamp = requestedAt;
+        if (ws && (ws.at >= requestedAt || Date.now() - ws.at <= BOOK_MAX_AGE_MS)) markets[coin] = applyLighterStats(ticker, ws.data, ws.at);
       }
       this.markets = markets;
       this.callbacks?.onMarkets(markets, true);
@@ -117,7 +134,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       this.directoryTimer = setTimeout(() => void this.loadMarkets(signal), 300_000);
     } catch {
       if (!signal.aborted && generation === this.directoryGeneration)
-        this.reconnect('Lighter market directory unavailable');
+        this.reconnect(serverRetryAt > Date.now() ? publicWaitReason() : 'Lighter market directory unavailable');
     }
   }
 
@@ -178,7 +195,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
     this.stopSocket();
     this.callbacks?.onQuoteExpired?.(reason);
     this.setStatus(stale ? 'stale' : 'reconnecting', reason);
-    const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.attempt++, 5));
+    const delay = Math.max(serverRetryAt - Date.now(), Math.min(30_000, 1000 * 2 ** Math.min(this.attempt++, 5)));
     this.retry = setTimeout(() => {
       this.retry = undefined;
       void this.loadMarkets(this.session.signal);
@@ -196,7 +213,7 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
     if (wait) {
       this.candleSession.abort();
       clearTimeout(this.candleTimer);
-      this.setStatus('reconnecting', 'Waiting for the Lighter public request budget');
+      this.setStatus('reconnecting', publicWaitReason());
       this.retry = setTimeout(() => this.startMarket(), wait);
       return;
     }
@@ -209,8 +226,8 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
       return;
     }
     this.socket = socket;
-    const watermark = this.bookWatermarks.get(market.marketId!) ?? { nonce: -1, micros: 0 };
-    this.bookWatermarks.set(market.marketId!, watermark);
+    const prefix = 'lighter.' + market.marketId;
+    const watermark = { nonce: this.checkpoints.read(prefix + '.nonce'), micros: this.checkpoints.read(prefix + '.micros') };
     const book = new LighterBook(watermark);
     let lastBookAt = 0;
     let lastPing = Date.now();
@@ -263,11 +280,17 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
         ) {
           const now = Date.now();
           const timestamp = lighterBookMicros(frame) / 1000;
-          if (timestamp < now - BOOK_MAX_AGE_MS || timestamp > now + 5000) {
+          if (!isExchangeTimestampFresh(Math.floor(timestamp), now, BOOK_MAX_AGE_MS)) {
             this.reconnect('Lighter order book timestamp is stale', true);
             return;
           }
-          const snapshot = book.apply(market.coin, frame.type === 'subscribed/order_book', frame);
+          let snapshot;
+          try {
+            snapshot = book.apply(market.coin, frame.type === 'subscribed/order_book', frame);
+          } finally {
+            this.checkpoints.advance(prefix + '.nonce', watermark.nonce);
+            this.checkpoints.advance(prefix + '.micros', watermark.micros);
+          }
           if (!snapshot) return;
           lastBookAt = Math.min(now, snapshot.timestamp);
           const ask = snapshot.asks[0],
@@ -317,16 +340,18 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
           frame.market_stats.market_id === market.marketId &&
           frame.market_stats.symbol === market.coin &&
           typeof frame.timestamp === 'number' &&
-          frame.timestamp >= Date.now() - BOOK_MAX_AGE_MS && frame.timestamp <= Date.now() + 5000
+          isExchangeTimestampFresh(frame.timestamp, Date.now(), BOOK_MAX_AGE_MS)
         ) {
           const id = market.marketId!;
-          if (frame.timestamp <= (this.statsTime.get(id) ?? 0)) return;
-          this.statsTime.set(id, frame.timestamp);
+          if (frame.timestamp <= this.checkpoints.read(prefix + '.mark')) return;
+          this.checkpoints.advance(prefix + '.mark', frame.timestamp);
+          this.wsStats.set(id, { data: frame.market_stats, at: frame.timestamp });
           const updated = applyLighterStats(
             this.markets[market.coin] ?? market,
             frame.market_stats,
             frame.timestamp,
           );
+          this.markets[market.coin] = updated;
           this.callbacks?.onMarkets({ [market.coin]: updated });
           if (updated.markPrice > 0) this.callbacks?.onMarkPrices({ [market.coin]: updated.markPrice }, frame.timestamp);
         }
@@ -363,8 +388,8 @@ export class LighterPublicAdapter implements MarketFeedAdapter {
         this.callbacks?.onCandlesSnapshot(coin, timeframe, bars, started);
       } catch {
         if (signal.aborted) return;
-        this.callbacks?.onCandleError?.('Lighter candle history unavailable. Retrying');
-        this.candleTimer = setTimeout(() => void loadHistory(Math.min(60_000, retryMs * 2)), retryMs);
+        this.callbacks?.onCandleError?.(serverRetryAt > Date.now() ? publicWaitReason() : 'Lighter candle history unavailable. Retrying');
+        this.candleTimer = setTimeout(() => void loadHistory(Math.min(60_000, retryMs * 2)), Math.max(retryMs, serverRetryAt - Date.now()));
       }
     };
     void loadHistory(5000);

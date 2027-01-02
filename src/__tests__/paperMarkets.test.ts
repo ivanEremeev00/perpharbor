@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import legacyFixture from '../../scripts/fixtures/paper-v2.json';
 import type { MarketTicker, VenueId } from '../adapters/types';
 import { PAPER_STORAGE_KEY, savedPaperMarkets, usePaperStore } from '../engine/paperStore';
@@ -115,7 +115,7 @@ describe('market-scoped Paper accounts', () => {
     paper().reloadFromStorage();
     expect(order(now + 1, 10).ok).toBe(false);
     expect(order(now + 2, -20).ok).toBe(false); // Snapshot at a new nonce, same ask.
-    expect(order(now + 3, 21).ok).toBe(true); // Observed change to this ask.
+    expect(order(now + 3, 21).ok).toBe(true); // Explicit withdrawal followed by reappearance.
   });
 
   it('preserves the original v2 data and conserves legacy free cash and reservations when splitting it by coin', () => {
@@ -229,5 +229,57 @@ describe('market-scoped Paper accounts', () => {
     expect(cash).toBeCloseTo(original.cashBalance, 10);
     expect(localStorage.getItem('perpharbor.paper.backup.v2')).toBe(raw);
     expect(localStorage.getItem(PAPER_STORAGE_KEY)).toBe(raw);
+  });
+  it.each(['lighter', 'hyperliquid'] as const)('checks the displayed version and the mark time after a same-direction add on %s', venue => {
+    vi.useFakeTimers();
+    try {
+      const t = Date.now();
+      activate(venue, 'BTC', 1);
+      const buy = { ...place, executionPrice: 100, sizeUsd: 100 };
+      expect(paper().placeMarketOrder(buy).ok).toBe(true);
+      const clicked = paper().positions.BTC!;
+      vi.setSystemTime(t + 20);
+      expect(paper().placeMarketOrder({ ...buy, slPrice: 95 }).ok).toBe(true);
+      paper().reloadFromStorage();
+      const position = paper().positions.BTC!;
+      expect(position.changedAt).toBe(t + 20);
+      expect(position.version).not.toBe(clicked.version);
+      expect(position.side).toBe(clicked.side);
+      expect(paper().closePosition('BTC', 99, 0, 'close', 'live', clicked).error).toMatch(/position changed/i);
+      expect(paper().reversePosition('BTC', 99, 99, 0, 'live', undefined, clicked).error).toMatch(/position changed/i);
+      const snapshot = { coin: 'BTC', timestamp: t + 20, spread: 1, spreadPct: 1, midPrice: 99.5,
+        bids: [{ price: 99, size: 2, total: 2, orders: 1, revision: -10 }],
+        asks: [{ price: 100, size: 3, total: 3, orders: 1, revision: -10 }] };
+      usePaperStore.setState({ depth: snapshot, bookTime: snapshot.timestamp });
+      for (const markTime of [t + 1, t + 20, NaN]) paper().processMarkTick('live', 'BTC', 93, 0, undefined, markTime);
+      expect(paper().positions.BTC).toEqual(position);
+      paper().processMarkTick('live', 'BTC', 93, 0, undefined, t + 21);
+      expect(paper().positions.BTC).toBeUndefined();
+      expect(paper().tradeHistory[0]).toMatchObject({ action: 'sl', price: 99, sizeCoins: 2 });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['lighter', 'hyperliquid'] as const)('shares decreased depth between Close, Reverse and resting limits after reload on %s', venue => {
+    activate(venue, 'BTC', 1);
+    expect(paper().placeMarketOrder({ ...place, executionPrice: 100, sizeUsd: 500 }).ok).toBe(true);
+    const t = Date.now();
+    const snapshot = (size: number, at: number) => ({
+      coin: 'BTC', timestamp: at, midPrice: 99.5, spread: 1, spreadPct: 1,
+      bids: [{ price: 99, size, total: size, revision: -10, orders: 1 }],
+      asks: [{ price: 100, size: 5, total: 5, revision: -10, orders: 1 }],
+    });
+    usePaperStore.setState({ depth: snapshot(3, t), bookTime: t });
+    expect(paper().closePosition('BTC', 99, 0).filledSize).toBe(3);
+    paper().reloadFromStorage();
+    usePaperStore.setState({ depth: snapshot(2, t + 1), bookTime: t + 1 });
+    expect(paper().closePosition('BTC', 99, 0).ok).toBe(false);
+    expect(paper().reversePosition('BTC', 99, 99, 0).ok).toBe(false);
+    expect(paper().placeLimitOrder({ ...place, side: 'short', sizeUsd: 99, limitPrice: 99,
+      executableBid: 98, executableBidSize: 1, quoteTimestamp: t + 1 }).ok).toBe(true);
+    paper().processQuoteTick('live', 'BTC', 99, 100, 2, 5, 0, undefined, t + 2, { bidRevision: -10, askRevision: -10 });
+    expect(paper().tradeHistory).toHaveLength(2);
+    expect(paper().positions.BTC!.sizeCoins).toBe(2);
+    expect(paper().openOrders).toHaveLength(1);
+    expect(paper().accounts.live.consumedQuotes['BTC:bid']!.byPrice).toEqual({ 99: 3 });
   });
 });

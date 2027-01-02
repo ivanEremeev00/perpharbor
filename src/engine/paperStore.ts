@@ -1,3 +1,4 @@
+import { MAX_CLOCK_LEAD_MS, QUOTE_FRESHNESS_MS as QUOTE_EXCHANGE_FRESHNESS_MS, isExchangeTimestampFresh } from '../adapters/feedTime';
 import { create } from 'zustand';
 import type { FeedMode, InstrumentRules, MarketTicker, OrderBookSnapshot, TopQuote, VenueId } from '../adapters/types';
 import { clampBuilderFeeBps } from '../config/brand.config';
@@ -80,6 +81,8 @@ export interface PaperPosition {
   pendingTpTriggered?: boolean;
   pendingExit?: 'liquidation' | 'sl' | 'tp';
   lastMarkAt?: number;
+  version?: string;
+  changedAt?: number;
   openedAt: number;
 }
 
@@ -170,6 +173,7 @@ export interface PlaceMarketOrderInput {
   executableSize?: number;
   /** Exchange observation timestamp of the executable quote (P1-08, P1-14) */
   quoteTimestamp?: number;
+  topQuoteRevision?: number;
   /** Local receipt timestamp of the executable quote side (P1-08) */
   quoteReceivedAt?: number;
   /** Timestamp of oppositeBookLevels L2 snapshot (P1-14) */
@@ -199,6 +203,7 @@ export interface PlaceLimitOrderInput {
   executableAskSize?: number;
   /** Timestamp of executable BBO quote */
   quoteTimestamp?: number;
+  topQuoteRevision?: number;
   /** Local receipt timestamp of the executable quote side (P1-08) */
   quoteReceivedAt?: number;
   /** Timestamp of oppositeBookLevels L2 snapshot */
@@ -305,8 +310,9 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
 
   const rawTp = sanitizeNullablePrice(r.tpPrice);
   const rawSl = sanitizeNullablePrice(r.slPrice);
-  const tpValid = rawTp !== null && validateBracketPrices(side, r.entryPrice, rawTp, null).valid;
-  const slValid = rawSl !== null && validateBracketPrices(side, r.entryPrice, null, rawSl).valid;
+  const version = typeof r.version === 'string' && r.version ? r.version : undefined;
+  const tpValid = rawTp !== null && (version !== undefined || validateBracketPrices(side, r.entryPrice, rawTp, null).valid);
+  const slValid = rawSl !== null && (version !== undefined || validateBracketPrices(side, r.entryPrice, null, rawSl).valid);
 
   return {
     coin: r.coin,
@@ -323,6 +329,8 @@ function validatePosition(key: string, raw: unknown): PaperPosition | null {
     tpPrice: tpValid ? rawTp : null,
     slPrice: slValid ? rawSl : null,
     ...(r.pendingExit === 'liquidation' || r.pendingExit === 'sl' || r.pendingExit === 'tp' ? { pendingExit: r.pendingExit } : {}),
+    ...(version ? { version } : {}),
+    ...(isFinitePositive(r.changedAt) ? { changedAt: r.changedAt } : {}),
     ...(isFinitePositive(r.lastMarkAt) ? { lastMarkAt: r.lastMarkAt } : {}),
     pendingTpTriggered: Boolean(r.pendingTpTriggered) && tpValid,
     openedAt: isFinitePositive(r.openedAt) ? r.openedAt : Date.now(),
@@ -424,12 +432,14 @@ function validateFill(raw: unknown): PaperFill | null {
   };
 }
 
-function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: boolean } {
+function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: boolean; repairedClock?: boolean } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ledger: makeEmptyLedger(), recovered: true };
   }
   const obj = raw as Record<string, unknown>;
   let recovered = false;
+  let repairedClock = false;
+  const latestPlausibleTime = Date.now() + MAX_CLOCK_LEAD_MS;
 
   const cashBalance = isFiniteNonNegative(obj.cashBalance)
     ? obj.cashBalance
@@ -479,6 +489,17 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
     recovered = true;
   }
 
+  // Older accounts predate position versions. A recorded fill identifies the last
+  // size change even when the position was opened considerably earlier.
+  for (const pos of Object.values(positions)) {
+    if (pos.version) continue;
+    const latest = tradeHistory.find(fill => fill.coin === pos.coin && fill.timestamp >= pos.openedAt);
+    if (latest) {
+      pos.version = latest.id;
+      pos.changedAt = latest.timestamp;
+    }
+  }
+
   const consumedQuotes: Record<string, ConsumedQuoteEntry> = {};
   if (obj.consumedQuotes && typeof obj.consumedQuotes === 'object' && !Array.isArray(obj.consumedQuotes)) {
     const entries = Object.entries(obj.consumedQuotes as Record<string, unknown>);
@@ -509,9 +530,14 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
         const revisions = e.revisions && typeof e.revisions === 'object'
           ? Object.fromEntries(Object.entries(e.revisions).filter(([price, rev]) => Object.hasOwn(cleanByPrice, price) && Number.isSafeInteger(rev)))
           : undefined;
+        const future = e.timestamp > latestPlausibleTime;
+        repairedClock ||= future;
         consumedQuotes[k] = {
           ...(revisions ? { revisions } : {}),
-          timestamp: e.timestamp,
+          // Older releases could persist the exchange time of an invalid future BBO.
+          // Keep the per-price debit and allow a fresh, validated book to set the next time.
+          timestamp: future ? 1 : e.timestamp,
+          ...(future && !revisions ? { revisions: {} } : {}),
           byPrice: cleanByPrice,
         };
       } else if (
@@ -520,8 +546,11 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
         isFinitePositive(e.price) &&
         isFinitePositive(e.consumedCoins)
       ) {
+        const future = e.exchangeTs > latestPlausibleTime;
+        repairedClock ||= future;
         consumedQuotes[k] = {
-          timestamp: e.exchangeTs,
+          timestamp: future ? 1 : e.exchangeTs,
+          ...(future ? { revisions: {} } : {}),
           byPrice: { [priceKey(e.price)]: e.consumedCoins },
         };
       } else {
@@ -541,7 +570,7 @@ function validateLedger(raw: unknown): { ledger: PaperAccountLedger; recovered: 
       orderSeq: maxSeq,
       consumedQuotes,
     },
-    recovered,
+    recovered, repairedClock,
   };
 }
 
@@ -553,6 +582,7 @@ function blockedAccounts() {
 export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
   accounts: Record<FeedMode, PaperAccountLedger>;
   storageRecovered: boolean;
+  repairedClock?: boolean;
 } {
   const defaults: Record<FeedMode, PaperAccountLedger> = {
     live: makeEmptyLedger(),
@@ -598,10 +628,30 @@ export function loadPaperAccountsFromStorage(scope?: PaperScope | null): {
         demo: legacy ? importLegacyMarket(demoRes.ledger, scope.coin) : demoRes.ledger,
       },
       storageRecovered: liveRes.recovered || demoRes.recovered,
+      repairedClock: !legacy && (liveRes.repairedClock || demoRes.repairedClock),
     };
   } catch {
     return { accounts: scope ? blockedAccounts() : defaults, storageRecovered: true };
   }
+}
+
+// Called under the account lock after validating the whole envelope. Repair only
+// the affected entries so every unrelated persisted field retains its original value.
+function repairFutureQuoteTimes(key: string, accounts: Record<FeedMode, PaperAccountLedger>) {
+  const serialized = window.localStorage.getItem(key);
+  if (!serialized) return;
+  const envelope = JSON.parse(serialized);
+  let changed = false;
+  for (const feed of ['live', 'demo'] as const) {
+    for (const [side, entry] of Object.entries(accounts[feed].consumedQuotes)) {
+      const raw = envelope.accounts[feed].consumedQuotes?.[side];
+      if (entry.timestamp === 1 && raw && (raw.timestamp ?? raw.exchangeTs) !== 1) {
+        envelope.accounts[feed].consumedQuotes[side] = entry;
+        changed = true;
+      }
+    }
+  }
+  if (changed) window.localStorage.setItem(key, JSON.stringify(envelope));
 }
 
 function savePaperAccounts(accounts: Record<FeedMode, PaperAccountLedger>, scope: PaperScope | null): void {
@@ -796,8 +846,8 @@ function executeFillOnLedger(
         isolatedMargin: totalMargin,
         maxLeverage: effectiveMaxLev,
       }),
-      tpPrice: mergedTp !== null && validateBracketPrices(side, weightedEntry, mergedTp, null).valid ? mergedTp : null,
-      slPrice: mergedSl !== null && validateBracketPrices(side, weightedEntry, null, mergedSl).valid ? mergedSl : null,
+      tpPrice: mergedTp,
+      slPrice: mergedSl,
     };
     fills.push({
       id: makeId('fill'),
@@ -945,6 +995,9 @@ function executeFillOnLedger(
     }
   }
 
+  const changed = nextPositions[coin];
+  const fill = fills[0];
+  if (changed && fill) nextPositions[coin] = { ...changed, version: fill.id, changedAt: fill.timestamp };
   return {
     next: {
       cashBalance: nextCash,
@@ -1010,6 +1063,8 @@ function closePositionOnLedger(
     timestamp: Date.now(),
   };
 
+  if (remaining) nextPositions[coin] = { ...nextPositions[coin]!, version: fill.id, changedAt: fill.timestamp };
+
   return {
     next: {
       cashBalance: ledger.cashBalance + settlement.returnedToCash,
@@ -1021,6 +1076,13 @@ function closePositionOnLedger(
     },
     result: { ok: true },
   };
+}
+
+type PositionIntent = Pick<PaperPosition, 'version' | 'openedAt' | 'side'>;
+
+function positionChanged(position: PaperPosition, intended?: PositionIntent): boolean {
+  return intended !== undefined && (position.side !== intended.side || position.openedAt !== intended.openedAt ||
+    position.version !== intended.version);
 }
 
 export interface PaperState {
@@ -1058,6 +1120,7 @@ export interface PaperState {
     builderFeeBps: number,
     action?: FillAction,
     feed?: FeedMode,
+    intended?: PositionIntent,
   ) => ActionResult;
   reversePosition: (
     coin: string,
@@ -1066,6 +1129,7 @@ export interface PaperState {
     builderFeeBps: number,
     feed?: FeedMode,
     marketSingleTierCap?: number | null,
+    intended?: PositionIntent,
   ) => ActionResult;
   /** Strictly mark-driven liquidation & TP/SL evaluation (P1-06, P1-08) */
   processMarkTick: (
@@ -1104,16 +1168,8 @@ function projectActive(activeFeed: FeedMode, accounts: Record<FeedMode, PaperAcc
   };
 }
 
-const QUOTE_EXCHANGE_FRESHNESS_MS = 30_000;
-
-function isQuoteTimestampFreshForExecution(exchangeTs: number | undefined, nowMs = Date.now()): boolean {
-  if (typeof exchangeTs !== 'number' || !Number.isFinite(exchangeTs) || exchangeTs <= 0) {
-    return true;
-  }
-  if (nowMs >= 1_000_000_000_000 && exchangeTs < 100_000_000_000) {
-    return true;
-  }
-  return nowMs - exchangeTs <= QUOTE_EXCHANGE_FRESHNESS_MS;
+function isQuoteTimestampFreshForExecution(timestamp: number | undefined, now = Date.now()): boolean {
+  return timestamp === undefined || isExchangeTimestampFresh(timestamp, now);
 }
 
 function consumedKey(coin: string, quoteSide: 'bid' | 'ask'): string {
@@ -1149,6 +1205,7 @@ interface ObservedDepth {
   topQuotePrice: number;
   topQuoteSize?: number;
   quoteTimestamp?: number;
+  topQuoteRevision?: number;
   bookTimestamp?: number;
   oppositeBookLevels?: readonly BookLiquidityLevel[];
   requestedCoins: number;
@@ -1179,12 +1236,12 @@ function reconcileObservedLevels(params: ObservedDepth): { levels: BookLiquidity
     }
     if (typeof topQuoteSize === 'number') {
       return {
-        levels: topQuoteSize > 0 ? [{ price: topQuotePrice, size: topQuoteSize }] : [],
+        levels: topQuoteSize > 0 ? [{ price: topQuotePrice, revision: params.topQuoteRevision, size: topQuoteSize }] : [],
         effectiveQuoteTs,
       };
     }
     return {
-      levels: [{ price: topQuotePrice, size: requestedCoins }],
+      levels: [{ price: topQuotePrice, revision: params.topQuoteRevision, size: requestedCoins }],
       effectiveQuoteTs,
     };
   }
@@ -1196,7 +1253,7 @@ function reconcileObservedLevels(params: ObservedDepth): { levels: BookLiquidity
     if (first && first.price === topQuotePrice) {
       if (typeof topQuoteSize === 'number' && topQuoteSize !== first.size) {
         const rest = cleanBook.slice(1);
-        const reconciled = topQuoteSize > 0 ? [{ price: topQuotePrice, size: topQuoteSize }, ...rest] : rest;
+        const reconciled = topQuoteSize > 0 ? [{ price: topQuotePrice, revision: params.topQuoteRevision, size: topQuoteSize }, ...rest] : rest;
         return { levels: reconciled, effectiveQuoteTs };
       }
       return { levels: cleanBook, effectiveQuoteTs };
@@ -1208,7 +1265,7 @@ function reconcileObservedLevels(params: ObservedDepth): { levels: BookLiquidity
       side === 'long' ? lvl.price > topQuotePrice : lvl.price < topQuotePrice,
     );
     const reconciled =
-      topSize > 0 ? [{ price: topQuotePrice, size: topSize }, ...strictlyWorse] : strictlyWorse;
+      topSize > 0 ? [{ price: topQuotePrice, revision: params.topQuoteRevision, size: topSize }, ...strictlyWorse] : strictlyWorse;
     return { levels: reconciled, effectiveQuoteTs };
   }
 
@@ -1239,7 +1296,7 @@ function getRemainingObservedLiquidity(
     // An unrelated book delta does not replenish this price.
     const priorNonce = Math.abs(prior.revisions?.[priceKey(price)] ?? 0);
     if (revision > priorNonce) return reportedSize;
-  } else if (snapshotTs > prior.timestamp) {
+  } else if (!prior.revisions && snapshotTs > prior.timestamp) {
     return reportedSize;
   }
   // Equal timestamp: subtract already-consumed quantity at this exact price level (P1-14)
@@ -1294,9 +1351,9 @@ function withRecordedConsumedLiquidity(
 
   const pKey = priceKey(price);
   const baseByPrice: Record<string, number> =
-    prior && (revision !== undefined || snapshotTs === prior.timestamp) ? { ...prior.byPrice } : {};
+    prior && (revision !== undefined || prior.revisions || snapshotTs === prior.timestamp) ? { ...prior.byPrice } : {};
   const previousRevision = prior?.revisions?.[pKey] ?? 0;
-  const revisions = revision === undefined ? undefined : {
+  const revisions = revision === undefined ? prior?.revisions : {
     ...prior?.revisions,
     [pKey]: Math.abs(revision) >= Math.abs(previousRevision) ? revision : previousRevision,
   };
@@ -1333,12 +1390,13 @@ function sweepPosition(
     side: sell ? 'short' as const : 'long' as const,
     topQuotePrice: quote ? (sell ? quote.bestBid : quote.bestAsk) : top?.price ?? 0,
     topQuoteSize: quote ? (sell ? quote.bestBidSize : quote.bestAskSize) : top?.size,
+    topQuoteRevision: sell ? quote?.bidRevision : quote?.askRevision,
     quoteTimestamp: quote?.timestamp, bookTimestamp: book.timestamp,
     oppositeBookLevels: levels, requestedCoins: position.sizeCoins,
   };
   const received = quote && ((sell ? quote.bidReceivedAt : quote.askReceivedAt) ?? quote.receivedAt);
   if (quote && quote.timestamp >= book.timestamp && (!depth.topQuotePrice || !depth.topQuoteSize ||
-      quote.timestamp > Date.now() + 5000 || (received != null && Date.now() - received > QUOTE_EXCHANGE_FRESHNESS_MS)))
+      quote.timestamp > Date.now() + MAX_CLOCK_LEAD_MS || (received != null && Date.now() - received > QUOTE_EXCHANGE_FRESHNESS_MS)))
     return reject('Waiting for executable exit depth');
   const available = remainingMarketDepth(depth, ledger.consumedQuotes, coin, szDecimals);
   const plan = planMarketSweep(available.levels, position.sizeCoins, szDecimals);
@@ -1427,7 +1485,7 @@ function executionBlocked(s: PaperState, feed: FeedMode, coin: string): boolean 
   if (s.scope && (coin !== s.scope.coin || feed !== s.activeFeed)) return true;
   return (feed === 'live' && s.liveExecutionPaused) || Boolean(s.scope && (
     !s.bookTime || Date.now() - s.bookTime > QUOTE_EXCHANGE_FRESHNESS_MS ||
-    s.bookTime > Date.now() + 5000 || !s.instrument
+    s.bookTime > Date.now() + MAX_CLOCK_LEAD_MS || !s.instrument
   ));
 }
 
@@ -1453,6 +1511,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     set({ scope, instrument, bookTime: 0, depth: null, quote: null, storageError: null, pendingLimitSelection: null, activeFeed: feed,
       liveExecutionPaused: feed === 'live', storageRecovered: loaded.storageRecovered,
       ...projectActive(feed, loaded.accounts) });
+    if (loaded.repairedClock && sharedStorageEnabled) void transactPaper(() => {});
   },
   activeFeed: 'live',
   liveExecutionPaused: false,
@@ -1519,6 +1578,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
       side: input.side,
       topQuotePrice: input.executionPrice,
       topQuoteSize: input.executableSize,
+      topQuoteRevision: input.topQuoteRevision,
       quoteTimestamp: input.quoteTimestamp,
       bookTimestamp: input.bookTimestamp,
       oppositeBookLevels: input.oppositeBookLevels,
@@ -1603,7 +1663,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
           fill.price,
           fill.sizeCoins,
           szDecimals,
-          input.oppositeBookLevels?.find(level => level.price === fill.price)?.revision,
+          levels.find(level => level.price === fill.price)?.revision,
         ),
       };
       remainingCoins = subtractSizeCoins(remainingCoins, fill.sizeCoins, szDecimals);
@@ -1723,7 +1783,8 @@ export const usePaperStore = create<PaperState>((set, get) => ({
         side: input.side,
         topQuotePrice: execPrice,
         topQuoteSize: explicitTopSize,
-        quoteTimestamp: input.quoteTimestamp,
+        topQuoteRevision: input.topQuoteRevision,
+      quoteTimestamp: input.quoteTimestamp,
         bookTimestamp: input.bookTimestamp,
         oppositeBookLevels: input.oppositeBookLevels,
         requestedCoins,
@@ -1813,7 +1874,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
             slice.price,
             slice.coins,
             szDecimals,
-            input.oppositeBookLevels?.find(level => level.price === slice.price)?.revision,
+            eligibleLevels.find(level => level.price === slice.price)?.revision,
           ),
         };
         // Integer-lot subtraction preserves exact lot count (8.3333 - 4 = 4.3333) (P2-02)
@@ -1957,7 +2018,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     set(projectActive(s.activeFeed, nextAccounts));
   },
 
-  closePosition: (coin, exitPrice, builderFeeBps, action = 'close', feedArg) => {
+  closePosition: (coin, exitPrice, builderFeeBps, action = 'close', feedArg, intended) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
     if (executionBlocked(s, feed, coin)) {
@@ -1966,6 +2027,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     const ledger = s.accounts[feed];
     const pos = ledger.positions[coin];
+    if (pos && positionChanged(pos, intended)) return { ok: false, error: 'Position changed. Review it before submitting again.' };
     if (!pos) return { ok: false, error: 'No open position' };
     const { next, result } = s.scope ? sweepPosition(s, ledger, pos, clampBuilderFeeBps(builderFeeBps), action) : closePositionOnLedger(ledger, {
       coin,
@@ -1983,7 +2045,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
     return result;
   },
 
-  reversePosition: (coin, closePrice, openPrice, builderFeeBps, feedArg, marketSingleTierCap) => {
+  reversePosition: (coin, closePrice, openPrice, builderFeeBps, feedArg, marketSingleTierCap, intended) => {
     const s = get();
     const feed = feedArg ?? s.activeFeed;
     if (executionBlocked(s, feed, coin)) {
@@ -1992,6 +2054,7 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     const ledger = s.accounts[feed];
     const pos = ledger.positions[coin];
+    if (pos && positionChanged(pos, intended)) return { ok: false, error: 'Position changed. Review it before submitting again.' };
     if (!pos) return { ok: false, error: 'No open position to reverse' };
     if (!isFinitePositive(closePrice) || !isFinitePositive(openPrice)) {
       return { ok: false, error: 'Waiting for executable market quote to reverse' };
@@ -2063,13 +2126,13 @@ export const usePaperStore = create<PaperState>((set, get) => ({
 
     const safeBuilderBps = clampBuilderFeeBps(builderFeeBps);
     if (s.scope) {
-      if (observedAt < pos.openedAt || observedAt <= (pos.lastMarkAt ?? 0) ||
-          observedAt < Date.now() - QUOTE_EXCHANGE_FRESHNESS_MS || observedAt > Date.now() + 5000) return;
+      if (!isExchangeTimestampFresh(observedAt) || observedAt <= (pos.changedAt ?? pos.openedAt) || observedAt <= (pos.lastMarkAt ?? 0)) return;
       const below = (price: number) => pos.side === 'long' ? markPrice <= price : markPrice >= price;
       const triggered = below(pos.liqPrice) ? 'liquidation' : pos.pendingExit ??
         (pos.slPrice && below(pos.slPrice) ? 'sl' :
           pos.tpPrice && (pos.side === 'long' ? markPrice >= pos.tpPrice : markPrice <= pos.tpPrice) ? 'tp' : undefined);
-      const marked = { ...pos, lastMarkAt: observedAt, pendingExit: triggered, pendingTpTriggered: triggered === 'tp' };
+      const version = triggered && triggered !== pos.pendingExit ? makeId('risk') : pos.version;
+      const marked = { ...pos, version, lastMarkAt: observedAt, pendingExit: triggered, pendingTpTriggered: triggered === 'tp' };
       const candidate = { ...ledger, positions: { ...ledger.positions, [coin]: marked } };
       const next = triggered ? sweepPosition(s, candidate, marked, safeBuilderBps, triggered).next : candidate;
       const accounts = { ...s.accounts, [feed]: next };
@@ -2439,6 +2502,7 @@ export async function transactPaper(operation: () => void, stillCurrent = () => 
       usePaperStore.setState(projectActive(current.activeFeed, loaded.accounts));
       lockedKey = key;
       try {
+        if (loaded.repairedClock) repairFutureQuoteTimes(key, loaded.accounts);
         operation();
       } finally { lockedKey = null; }
     });

@@ -162,7 +162,7 @@ export function parseLighterTrades(frame: Fields, market: MarketTicker): TradeTi
 
 type SideLevels = Map<number, { size: number; revision: number }>;
 
-function applyLevels(side: SideLevels, rows: unknown, revision: number) {
+function applyLevels(side: SideLevels, deleted: Set<number>, rows: unknown, revision: number) {
   if (!Array.isArray(rows)) throw Error('Missing book side');
   for (const row of rows) {
     if (!isRecord(row)) throw Error('Invalid level');
@@ -170,8 +170,15 @@ function applyLevels(side: SideLevels, rows: unknown, revision: number) {
       size = number(row.size);
     if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(size) || size < 0)
       throw Error('Invalid level');
-    if (size === 0) side.delete(price);
-    else if (side.get(price)?.size !== size) side.set(price, { size, revision });
+    if (size === 0) {
+      side.delete(price);
+      deleted.add(price);
+      if (deleted.size > 512) deleted.delete(deleted.values().next().value!);
+    } else {
+      const previous = side.get(price);
+      const generation = deleted.delete(price) ? revision : previous?.revision ?? -Math.abs(revision);
+      side.set(price, { size, revision: generation });
+    }
   }
 }
 
@@ -197,6 +204,8 @@ export function lighterBookMicros(frame: Fields): number {
 export class LighterBook {
   private bids: SideLevels = new Map();
   private asks: SideLevels = new Map();
+  private removedBids = new Set<number>();
+  private removedAsks = new Set<number>();
   private nonce: number | null = null;
   constructor(private readonly watermark = { nonce: -1, micros: 0 }) {}
 
@@ -220,8 +229,8 @@ export class LighterBook {
       throw Error('Invalid or regressing exchange book time');
     // A snapshot cannot attest when an individual level last changed.
     const revision = snapshot ? -data.nonce : data.nonce;
-    applyLevels(this.bids, data.bids, revision);
-    applyLevels(this.asks, data.asks, revision);
+    applyLevels(this.bids, this.removedBids, data.bids, revision);
+    applyLevels(this.asks, this.removedAsks, data.asks, revision);
     this.nonce = data.nonce;
     this.watermark.micros = micros;
     const timestamp = Math.floor(micros / 1000);

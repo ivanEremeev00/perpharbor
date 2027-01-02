@@ -275,6 +275,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       side,
       topQuotePrice: marketExecPrice,
       topQuoteSize: side === 'long' ? bestAskSize : bestBidSize,
+      topQuoteRevision: side === 'long' ? effectiveTopQuote?.askRevision : effectiveTopQuote?.bidRevision,
       quoteTimestamp: previewQuoteTs,
       bookTimestamp: previewActiveBook ? previewBookTs : undefined,
       oppositeBookLevels,
@@ -288,6 +289,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
     bestAskSize,
     bestBidSize,
     previewActiveBook,
+    effectiveTopQuote,
     previewQuoteTs,
     previewBookTs,
     consumedQuotes,
@@ -460,6 +462,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       liveMarketState.orderBook,
       submitNowMs,
     );
+    const topQuoteRevision = side === 'long' ? liveTopQuote?.askRevision : liveTopQuote?.bidRevision;
     const submitMarketExecPrice = side === 'long' ? liveQuotes.bestAsk : liveQuotes.bestBid;
     const submitQuoteReceivedAt = side === 'long' ? liveQuotes.askReceivedAt : liveQuotes.bidReceivedAt;
     const oppositeBookLevels = side === 'long' ? liveQuotes.activeBook?.asks : liveQuotes.activeBook?.bids;
@@ -489,7 +492,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
         tpPrice: parsedTp,
         slPrice: parsedSl,
         executableSize: side === 'long' ? liveQuotes.bestAskSize : liveQuotes.bestBidSize,
-        quoteTimestamp: liveQuotes.quoteTimestamp,
+        topQuoteRevision, quoteTimestamp: liveQuotes.quoteTimestamp,
         quoteReceivedAt: submitQuoteReceivedAt,
         bookTimestamp: liveQuotes.activeBook ? liveQuotes.bookTimestamp : undefined,
         oppositeBookLevels,
@@ -525,7 +528,7 @@ export function OrderTicketPanel({ initialSide, initialSideNonce }: OrderTicketP
       executableAsk: liveQuotes.bestAsk,
       executableBidSize: liveQuotes.bestBidSize,
       executableAskSize: liveQuotes.bestAskSize,
-      quoteTimestamp: liveQuotes.quoteTimestamp,
+      topQuoteRevision, quoteTimestamp: liveQuotes.quoteTimestamp,
       quoteReceivedAt: submitQuoteReceivedAt,
       bookTimestamp: liveQuotes.activeBook ? liveQuotes.bookTimestamp : undefined,
       oppositeBookLevels,

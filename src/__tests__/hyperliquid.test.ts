@@ -54,7 +54,9 @@ class MockWebSocket {
 }
 
 describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
+  let quoteEpoch = 0;
   beforeEach(() => {
+    quoteEpoch = Date.now() - 2100;
     usePaperStore.setState(usePaperStore.getInitialState(), true);
     useMarketStore.getState().stopFeed();
     usePaperStore.getState().resetAccount('live');
@@ -157,7 +159,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     const asks = Array.from({ length: 16 }, (_, i) => ({ px: String(50001 + i), sz: '1.5', n: 2 }));
     sockets[0]!.triggerMessage({
       channel: 'l2Book',
-      data: { coin: 'BTC', time: 1000, levels: [bids, asks] },
+      data: { coin: 'BTC', time: quoteEpoch + 1000, levels: [bids, asks] },
     });
 
     // Repeated BBO ticks moving up 10 dollars must NOT prune or overwrite the L2 ladder!
@@ -166,7 +168,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
         channel: 'bbo',
         data: {
           coin: 'BTC',
-          time: 1000 + step * 100,
+          time: quoteEpoch + 1000 + step * 100,
           bbo: [
             { px: String(50000 + step), sz: '2.0', n: 4 },
             { px: String(50001 + step), sz: '2.0', n: 4 },
@@ -180,10 +182,10 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     expect(books).toHaveLength(1);
     expect(books[0]!.asks).toHaveLength(16);
     expect(books[0]!.bids).toHaveLength(16);
-    expect(books[0]!.timestamp).toBe(1000);
+    expect(books[0]!.timestamp).toBe(quoteEpoch + 1000);
     expect(quotes.length).toBeGreaterThanOrEqual(11);
     expect(quotes[quotes.length - 1]!.bestAsk).toBe(50011);
-    expect(quotes[quotes.length - 1]!.timestamp).toBe(2000);
+    expect(quotes[quotes.length - 1]!.timestamp).toBe(quoteEpoch + 2000);
   });
 
   it('prevents delayed initial BTC/15m bootstrap from overwriting selected DOGE/5m candles (P1-04)', async () => {
@@ -505,7 +507,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
         channel: 'bbo',
         data: {
           coin: 'BTC',
-          time: 1000,
+          time: Date.now(),
           bbo: [
             { px: '99', sz: '2', n: 1 },
             { px: '100', sz: '2', n: 1 },
@@ -594,7 +596,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
       channel: 'bbo',
       data: {
         coin: 'BTC',
-        time: 2000,
+        time: quoteEpoch + 2000,
         bbo: [
           { px: '109', sz: '10', n: 1 },
           { px: '110', sz: '10', n: 1 },
@@ -605,7 +607,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
       channel: 'l2Book',
       data: {
         coin: 'BTC',
-        time: 1000,
+        time: quoteEpoch + 1000,
         levels: [
           [{ px: '99', sz: '50', n: 2 }],
           [{ px: '100', sz: '50', n: 2 }],
@@ -618,7 +620,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
     expect(emittedBooks).toHaveLength(1);
     expect(emittedQuotes).toHaveLength(1);
     expect(emittedQuotes[0]!.bestAsk).toBe(110);
-    expect(emittedQuotes[0]!.timestamp).toBe(2000);
+    expect(emittedQuotes[0]!.timestamp).toBe(quoteEpoch + 2000);
   });
 
   it('allows fresh REST snapshots on revisit to update cached REST buckets while preserving in-flight WS bars (P2-07)', () => {
@@ -727,7 +729,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
       channel: 'bbo',
       data: {
         coin: 'BTC',
-        time: 1000,
+        time: quoteEpoch + 1000,
         bbo: [
           { px: '98', sz: '20', n: 1 },
           { px: '99', sz: '20', n: 1 },
@@ -738,7 +740,7 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
       channel: 'bbo',
       data: {
         coin: 'BTC',
-        time: 2000,
+        time: quoteEpoch + 2000,
         bbo: [
           { px: '101', sz: '20', n: 1 },
           { px: '102', sz: '20', n: 1 },
@@ -818,13 +820,13 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
   it('publishes empty executable quote when BBO withdraws BOTH sides ([null, null]) so both buy and sell disable (P1-05)', () => {
     const parsed = parseHlWsMessage({
       channel: 'bbo',
-      data: { coin: 'BTC', time: 2000, bbo: [null, null] },
+      data: { coin: 'BTC', time: quoteEpoch + 2000, bbo: [null, null] },
     });
     expect(parsed.kind).toBe('bbo');
     if (parsed.kind === 'bbo') {
       expect(parsed.quote.bestBid).toBe(0);
       expect(parsed.quote.bestAsk).toBe(0);
-      expect(parsed.quote.timestamp).toBe(2000);
+      expect(parsed.quote.timestamp).toBe(quoteEpoch + 2000);
     }
 
     const sockets: MockWebSocket[] = [];
@@ -856,13 +858,13 @@ describe('Hyperliquid adapter & marketStore (P1-02..P1-06, P2-07)', () => {
       channel: 'l2Book',
       data: {
         coin: 'BTC',
-        time: 1000,
+        time: quoteEpoch + 1000,
         levels: [[{ px: '99', sz: '10', n: 1 }], [{ px: '100', sz: '10', n: 1 }]],
       },
     });
     sockets[0]!.triggerMessage({
       channel: 'bbo',
-      data: { coin: 'BTC', time: 2000, bbo: [null, null] },
+      data: { coin: 'BTC', time: quoteEpoch + 2000, bbo: [null, null] },
     });
     adapter.disconnect();
 

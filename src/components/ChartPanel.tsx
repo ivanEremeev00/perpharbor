@@ -57,6 +57,7 @@ export function ChartPanel() {
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
+  const plottedBars = useRef(new Map<number, CandleBar>());
   const lastCandleTimeRef = useRef<number>(0);
   const lastCrosshairTimeRef = useRef<number | null>(null);
 
@@ -240,6 +241,7 @@ export function ChartPanel() {
     if (currentBars.length === 0) {
       candleSeries.setData([]);
       volumeSeries.setData([]);
+      plottedBars.current.clear();
       lastCandleTimeRef.current = 0;
       return;
     }
@@ -270,6 +272,7 @@ export function ChartPanel() {
         color: c.close >= c.open ? theme.colors.volumeUp : theme.colors.volumeDown,
       })),
     );
+    plottedBars.current = new Map(deduped.map(bar => [bar.time, bar]));
     lastCandleTimeRef.current = deduped[deduped.length - 1]?.time ?? 0;
     chart.timeScale().fitContent();
   }, [candleVersion, activeCoin, activeTimeframe]);
@@ -284,11 +287,19 @@ export function ChartPanel() {
     const theme = THEMES[useBrandStore.getState().themeId];
     try {
       // React may batch a final update to the previous bar with the opening of the next.
-      for (const bar of candles.filter(c => c.time >= lastCandleTimeRef.current)) {
-        candleSeries.update({ time: bar.time as UTCTimestamp, open: bar.open, high: bar.high, low: bar.low, close: bar.close });
+      for (const bar of candles) {
+        if (plottedBars.current.get(bar.time) === bar) continue;
+        const historical = bar.time < lastCandleTimeRef.current;
+        candleSeries.update({ time: bar.time as UTCTimestamp, open: bar.open, high: bar.high, low: bar.low, close: bar.close }, historical);
         volumeSeries.update({ time: bar.time as UTCTimestamp, value: bar.volume,
-          color: bar.close >= bar.open ? theme.colors.volumeUp : theme.colors.volumeDown });
-        lastCandleTimeRef.current = bar.time;
+          color: bar.close >= bar.open ? theme.colors.volumeUp : theme.colors.volumeDown }, historical);
+        plottedBars.current.set(bar.time, bar);
+        lastCandleTimeRef.current = Math.max(lastCandleTimeRef.current, bar.time);
+      }
+      const first = candles[0]?.time ?? 0;
+      for (const time of plottedBars.current.keys()) {
+        if (time >= first) break;
+        plottedBars.current.delete(time);
       }
     } catch {
       // ignore out-of-order candle update during rapid symbol switch

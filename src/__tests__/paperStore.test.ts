@@ -10,7 +10,9 @@ import {
 } from '../engine/paperStore';
 
 describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
+  let quoteTime = 0;
   beforeEach(() => {
+    quoteTime = Date.now();
     window.localStorage.clear();
     usePaperStore.getState().setLiveExecutionPaused(false);
     usePaperStore.getState().resetAccount('live');
@@ -322,8 +324,8 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
       executableAsk: 110,
       executableBidSize: 4,
       executableAskSize: 4,
-      quoteTimestamp: 2000,
-      bookTimestamp: 1000,
+      quoteTimestamp: quoteTime,
+      bookTimestamp: quoteTime - 1000,
       oppositeBookLevels: [{ price: 100, size: 50 }],
     });
 
@@ -366,8 +368,8 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
       executableBid: 99,
       executableAsk: 100,
       executableAskSize: 4,
-      quoteTimestamp: 2000,
-      bookTimestamp: 1000,
+      quoteTimestamp: quoteTime,
+      bookTimestamp: quoteTime - 1000,
     });
 
     expect(res.ok).toBe(true);
@@ -615,18 +617,18 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     });
 
     // BBO at t=1000 shows 4 coins @ ask 100 -> fills 4 coins (6 remaining)
-    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1000);
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, quoteTime);
     expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(4);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
 
     // Reload from localStorage between BBO(t=1000) and equivalent L2(t=1000) -> MUST remember 4 consumed! (P1-14)
     usePaperStore.getState().reloadFromStorage();
-    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1000);
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, quoteTime);
     expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(4);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
 
     // Newer quote at t=1500 showing fresh 4 coins @ 100 -> fills 4 more (total 8)
-    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, 1500);
+    usePaperStore.getState().processQuoteTick('live', 'SOL', 99, 100, 10, 4, 0, undefined, quoteTime + 1);
     expect(usePaperStore.getState().positions.SOL?.sizeCoins).toBe(8);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(2);
   });
@@ -646,7 +648,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
       executableAsk: 105,
     });
 
-    const T = 10_000;
+    const T = Date.now();
     // Fill 4 @ ask 100, exchange time T -> leaves 6 resting
     usePaperStore.getState().processQuoteTick('live', 'BTC', 99, 100, 10, 4, 0, undefined, T);
     expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
@@ -688,7 +690,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
       executableAsk: 105,
     });
 
-    const T = 50_000;
+    const T = Date.now();
     usePaperStore.getState().processQuoteTick('live', 'BTC', 99, 100, 10, 4, 0, undefined, T);
     expect(usePaperStore.getState().positions.BTC?.sizeCoins).toBe(4);
     expect(usePaperStore.getState().openOrders[0]?.sizeCoins).toBe(6);
@@ -755,7 +757,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('caps aggregate immediate fills at displayed multi-level depth across sequential crossing limits on both sides (P1-14)', () => {
-    const T = 80_000;
+    const T = Date.now();
 
     // 1. Fresh two-level ask book (2@100, 2@101): two sequential 4-coin buy limits @ 101 without book update
     const buy1 = usePaperStore.getState().placeLimitOrder({
@@ -877,7 +879,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('rejects manual Market buy/sell after Limit exhausts all observed depth at T, including after reload, and executes on T+1 (P1-14)', () => {
-    const T = 90_000;
+    const T = Date.now();
 
     // 1. Buy side: ask book (2@100, 2@101) at T -> 4-coin crossing Limit fills all 4
     const buyLimit = usePaperStore.getState().placeLimitOrder({
@@ -999,7 +1001,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('gives BBO precedence over conflicting L2 at equal timestamps for price and size on both sides (P1)', () => {
-    const T = 95_000;
+    const T = Date.now();
 
     // 1. Buy price conflict at equal timestamp T: L2 ask 50,000 replaced by BBO ask 50,002
     const buyConflict = usePaperStore.getState().placeMarketOrder({
@@ -1070,7 +1072,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('applies $1 minimum to aggregate order notional across sub-$1 DOGE levels (P2-1)', () => {
-    const T = 96_000;
+    const T = Date.now();
     // 5 @ 0.15000 ($0.75) + 5 @ 0.15001 ($0.75005) = $1.50005 aggregate >= $1
     const mkt = usePaperStore.getState().placeMarketOrder({
       coin: 'DOGE',
@@ -1120,7 +1122,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('returns accurate weighted-average price and distinguishes 4/4, 4/10 partial, and level-2-only Market confirmations (P2-2)', () => {
-    const T = 97_000;
+    const T = Date.now();
     const book = [
       { price: 100, size: 2 },
       { price: 101, size: 2 },
@@ -1213,7 +1215,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('enforces inclusive $1.00 aggregate Market minimum at exact decimal precision (0.99998 reject, 1.00000 fill, 1.00002 fill) (P2)', () => {
-    const T = 98_000;
+    const T = Date.now();
 
     // 1. Below minimum: 3 * 0.20042 + 2 * 0.19936 = 0.99998 -> REJECTED with 0 fills & 0 fees
     const belowMin = usePaperStore.getState().placeMarketOrder({
@@ -1291,7 +1293,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     const persisted = localStorage.getItem(PAPER_STORAGE_KEY);
     const result = usePaperStore.getState().placeMarketOrder({
       coin: 'DOGE', side: 'long', leverage: 5, szDecimals: 0, sizeUsd: 1.01, builderFeeBps: 0,
-      executionPrice: 0.19937, executableSize: 2, quoteTimestamp: 99000, bookTimestamp: 99000,
+      executionPrice: 0.19937, executableSize: 2, quoteTimestamp: quoteTime, bookTimestamp: quoteTime,
       oppositeBookLevels: [{ price: 0.19937, size: 2 }, { price: 0.20042, size: 3 }],
     });
     expect(result).toMatchObject({ ok: false, error: 'Minimum quantized order size is $1.00' });
@@ -1304,7 +1306,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     const before = structuredClone(usePaperStore.getState().accounts.live);
     const result = usePaperStore.getState().placeMarketOrder({
       coin: 'DOGE', side: 'long', leverage: 5, szDecimals: 0, sizeUsd: 1.01, builderFeeBps: 0,
-      executionPrice: 0.19937, executableSize: 2, quoteTimestamp: 99000, bookTimestamp: 99000,
+      executionPrice: 0.19937, executableSize: 2, quoteTimestamp: quoteTime, bookTimestamp: quoteTime,
       oppositeBookLevels: [{ price: 0.19937, size: 2 }, { price: 0.20042, size: 3 }], tpPrice: 0.1998,
     });
     expect(result).toMatchObject({ ok: false, error: 'Long Take Profit must be above entry price' });
@@ -1318,7 +1320,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
     }));
     const result = usePaperStore.getState().placeMarketOrder({
       coin: 'DOGE', side: 'long', leverage: 5, szDecimals: 0, sizeUsd: 2.5, builderFeeBps: 0,
-      executionPrice: 0.5, executableSize: 2, quoteTimestamp: 99000, bookTimestamp: 99000,
+      executionPrice: 0.5, executableSize: 2, quoteTimestamp: quoteTime, bookTimestamp: quoteTime,
       oppositeBookLevels: [{ price: 0.5, size: 2 }, { price: 0.55, size: 3 }],
     });
     expect(result).toMatchObject({ ok: true, filledSize: 2, filledNotionalUsd: 1 });
@@ -1337,7 +1339,7 @@ describe('paperStore (P1-01, P1-06..P1-10, P1-14, P1-15, P2-03, P2-08)', () => {
   });
 
   it('enforces inclusive $1.00 aggregate Market BUY minimum across two asks (0.99998 reject, 1.00000 fill, 1.00002 fill) (P2)', () => {
-    const T = 99_000;
+    const T = Date.now();
 
     // 1. Buy 5 DOGE lifting 2 @ 0.19936 + 3 @ 0.20042 = $0.99998 -> REJECTED (0 fills, 0 fees)
     const buyBelow = usePaperStore.getState().placeMarketOrder({

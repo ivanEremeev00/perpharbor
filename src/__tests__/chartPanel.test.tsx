@@ -30,6 +30,7 @@ vi.mock('lightweight-charts', () => {
   };
 });
 
+import { MarketFeedController } from '../adapters';
 import { ChartPanel } from '../components/ChartPanel';
 import { useMarketStore } from '../store/marketStore';
 
@@ -98,5 +99,28 @@ describe('ChartPanel mobile OHLCV overlay (v0.2 UI P2-4)', () => {
       [final.time, 401], [final.time, 240], [next.time, 400], [next.time, 0.001],
     ]);
     expect(screen.getByTestId('chart-ohlcv-volume')).toHaveTextContent('0.001');
+  });
+  it('updates both series when the REST window already contains the next Lighter candle', () => {
+    const starts = vi.spyOn(MarketFeedController.prototype, 'start').mockImplementation(() => {});
+    try {
+      useMarketStore.getState().startFeed('live', { venue: 'lighter', activeCoin: 'BTC', activeTimeframe: '15m' });
+      const feed = starts.mock.calls[0]![3];
+      const first = { time: 1600000000, open: 100, close: 101, high: 105, low: 99, volume: 2, lastTradeId: 40 };
+      const next = { ...first, time: first.time + 900, close: 103, volume: 1, lastTradeId: 44 };
+      feed.onCandlesSnapshot('BTC', '15m', [first, next]);
+      render(<ChartPanel />);
+      plotted.update.mockClear();
+      act(() => {
+        feed.onCandleUpdate('BTC', '15m', { ...first, close: 104, volume: 5, lastTradeId: 43 });
+        feed.onCandleUpdate('BTC', '15m', { ...next, volume: 2, lastTradeId: 45 });
+        feed.onCandleUpdate('BTC', '15m', first);
+      });
+      expect(useMarketStore.getState().candles.map(b => [b.close, b.volume, b.lastTradeId])).toEqual([
+        [104, 5, 43], [103, 2, 45],
+      ]);
+      expect(plotted.update.mock.calls.map(([bar, historical]) => [bar.time, bar.close ?? bar.value, historical])).toEqual([
+        [first.time, 104, true], [first.time, 5, true], [next.time, 103, false], [next.time, 2, false],
+      ]);
+    } finally { useMarketStore.getState().stopFeed(); starts.mockRestore(); }
   });
 });

@@ -3,7 +3,7 @@ import { chromium } from 'playwright-core';
 
 const scenario = process.argv[2] ?? 'live';
 const origin = process.env.TERMINAL_URL ?? 'http://127.0.0.1:4173';
-assert.ok(['live', 'switch'].includes(scenario), 'Choose live or switch');
+assert.ok(['live', 'switch', 'switch-paced'].includes(scenario), 'Choose live, switch or switch-paced');
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 page.setDefaultTimeout(25_000);
@@ -11,15 +11,82 @@ const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 const ui = (id) => page.getByTestId(id);
 const observed = new Set();
-page.on('websocket', (socket) => {
+const timeline = [];
+const streams = [];
+const start = Date.now();
+let step = 'initial market';
+function record(event, details = {}) {
+  timeline.push({ ms: Date.now() - start, step, event, ...details });
+  if (timeline.length > 200) timeline.shift();
+}
+await page.exposeFunction('reportPublicFeedStatus', state => record('terminal status', state));
+await page.addInitScript(() => {
+  let previous, scheduled = false;
+  function sample() {
+    scheduled = false;
+    const field = id => document.querySelector('[data-testid="' + id + '"]');
+    const state = { venue: field('venue-selector')?.value, market: field('coin-selector-trigger')?.textContent,
+      outage: field('feed-outage-banner')?.textContent, candleError: field('chart-panel')?.querySelector('[role="status"]')?.textContent };
+    const signature = JSON.stringify(state);
+    if (signature !== previous) {
+      previous = signature;
+      void window.reportPublicFeedStatus(state);
+    }
+  }
+  new MutationObserver(() => {
+    if (!scheduled) {
+      scheduled = true;
+      requestAnimationFrame(sample);
+    }
+  }).observe(document, { childList: true, subtree: true, characterData: true });
+});
+const requests = new WeakMap();
+page.on('request', req => {
+  if (!['api.hyperliquid.xyz', 'mainnet.zklighter.elliot.ai'].includes(new URL(req.url()).hostname)) return;
+  const url = new URL(req.url());
+  const name = url.pathname === '/info' ? String(req.postDataJSON()?.type) :
+    url.pathname + (url.searchParams.has('market_id') ? '/' + url.searchParams.get('market_id') : '');
+  requests.set(req, { name, at: Date.now() });
+  record('request', { name });
+});
+page.on('response', res => {
+  const request = requests.get(res.request());
+  if (request) record('response', { name: request.name, status: res.status(), retryAfter: res.headers()['retry-after'], duration: Date.now() - request.at });
+});
+page.on('requestfailed', req => {
+  if (requests.has(req)) record('request failed', { name: requests.get(req).name, error: req.failure()?.errorText });
+});
+page.on('websocket', socket => {
+  const id = streams.length;
+  const stream = { id, host: new URL(socket.url()).hostname, channels: {} };
+  streams.push(stream);
+  record('socket', { id, host: stream.host });
+  socket.on('close', () => record('socket closed', { id }));
+  socket.on('socketerror', error => record('socket error', { id, error: String(error) }));
+  socket.on('framesent', ({ payload }) => {
+    if (typeof payload !== 'string') return;
+    const frame = JSON.parse(payload);
+    if ([frame.method, frame.type].includes('subscribe')) record('subscribe', { id, channel: frame.subscription ?? frame.channel });
+  });
   socket.on('framereceived', ({ payload }) => {
     if (typeof payload !== 'string') return;
     const frame = JSON.parse(payload);
-    observed.add(new URL(socket.url()).hostname + '/' + (frame.type ?? frame.channel));
+    const kind = frame.type ?? frame.channel;
+    observed.add(stream.host + '/' + kind);
+    const channel = frame.channel ?? kind;
+    const previous = stream.channels[channel];
+    const book = frame.order_book;
+    const time = book ? (book.last_updated_at / 1000 || frame.timestamp) : frame.data?.time;
+    const sample = { type: kind, nonce: book?.nonce, begin: book?.begin_nonce, age: time ? Math.round(Date.now() - time) : undefined };
+    if (!previous || kind?.startsWith('subscribed/') || (book && previous.nonce !== book.begin_nonce))
+      record('frame', { id, channel, ...sample });
+    stream.channels[channel] = { ...sample, count: (previous?.count ?? 0) + 1 };
   });
 });
 async function ready() {
+  record('waiting for first bid');
   await ui('orderbook-bid-row').first().waitFor();
+  record('first bid displayed');
   await ui('orderbook-ask-row').first().waitFor();
   await ui('chart-ohlcv-overlay').waitFor();
   await ui('ordertype-market-btn').click();
@@ -27,10 +94,26 @@ async function ready() {
     () => document.querySelector('[data-testid="submit-order-btn"]')?.disabled === false,
   );
 }
+// A separate low-frequency workload. The strict switch scenario and its 25 s
+// assertions stay identical; neither mode restarts a failed assertion or session.
+let lastTransition = 0;
+async function paceTransition() {
+  if (scenario !== 'switch-paced') return;
+  const wait = Math.max(0, lastTransition + 30_000 - Date.now());
+  if (wait) {
+    record('paced transition', { wait });
+    await new Promise(resolve => setTimeout(resolve, wait));
+  }
+  lastTransition = Date.now();
+}
 async function selectMarket(coin) {
+  await paceTransition();
+  step = 'select ' + coin;
+  record('market selection');
   await ui('coin-selector-trigger').click();
   await ui('coin-option-' + coin).click();
   await ready();
+  record('market ready');
 }
 async function count(tab, expected) {
   await page.waitForFunction(([tab, expected]) => {
@@ -115,6 +198,7 @@ try {
     await ui('layout-preset-left-ticket').click();
     await ready();
     await openPaper('short', 250);
+    await paceTransition();
     await ui('venue-selector').selectOption('lighter');
     await ready();
     await count('positions', 0);
@@ -142,6 +226,7 @@ try {
         .then((s) => s.toLowerCase()),
       'demo paper',
     );
+    await paceTransition();
     await ui('feed-toggle-live').click();
     await ready();
     await selectMarket('BTC');
@@ -152,7 +237,9 @@ try {
     await ui('mobile-tab-positions').click();
     await count('positions', 1);
     await count('orders', 0);
+    await paceTransition();
     await ui('venue-selector').selectOption('lighter');
+    await paceTransition();
     await page.reload();
     assert.equal(await ui('venue-selector').inputValue(), 'lighter');
     await ui('mobile-tab-book').click();
@@ -180,6 +267,16 @@ try {
     );
   }
   assert.deepEqual(errors, []);
+} catch (error) {
+  const state = await page.evaluate(() => {
+    const element = id => document.querySelector('[data-testid="' + id + '"]');
+    return { venue: element('venue-selector')?.value, market: element('coin-selector-trigger')?.textContent,
+      outage: element('feed-outage-banner')?.textContent, bid: element('orderbook-bid-row')?.textContent,
+      ask: element('orderbook-ask-row')?.textContent, submitDisabled: element('submit-order-btn')?.disabled };
+  }).catch(String);
+  record('failed', { state, error: error.message });
+  throw error;
 } finally {
+  console.log(JSON.stringify({ scenario, started: new Date(start).toISOString(), timeline, streams }));
   await browser.close();
 }

@@ -2,81 +2,16 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 
-const origin = process.env.TERMINAL_URL ?? 'http://127.0.0.1:4173';
+import { installFeeds, terminal, until } from './fixtures/public-feeds.mjs';
 const legacy = await readFile(new URL('./fixtures/paper-v2.json', import.meta.url), 'utf8');
 const original = JSON.parse(legacy).accounts.live;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
 const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
-const btc = {
-  market_id: 1, symbol: 'BTC', market_type: 'perp', status: 'active', multiplier: '1',
-  mark_price: '100', min_base_amount: '0.00007', min_quote_amount: '10', order_quote_limit: '500000',
-  supported_price_decimals: 1, supported_size_decimals: 5, min_initial_margin_fraction: 200,
-  maintenance_margin_fraction: 120, taker_fee: '0', maker_fee: '0',
-  daily_price_change: 0, daily_quote_token_volume: 100, open_interest_usd: 100,
-};
 const accountKey = 'perpharbor.paper.v3.lighter.1';
 const pageErrors = [];
-await context.addInitScript(({ legacy }) => {
-  if (!localStorage.getItem('perpharbor.market.selection.v1')) {
-    localStorage.setItem('perpharbor.market.selection.v1', JSON.stringify({
-      venue: 'lighter', feedMode: 'live', activeCoin: 'BTC', activeTimeframe: '15m',
-    }));
-    localStorage.setItem('perpharbor.paper.v2', legacy);
-  }
-}, { legacy });
-await context.route(/^https:\/\//, route => {
-  const url = new URL(route.request().url());
-  if (url.pathname.endsWith('/orderBookDetails')) return route.fulfill({ json: { code: 200, order_book_details: [btc] } });
-  if (url.pathname.endsWith('/candles')) return route.fulfill({ json: { code: 200, r: url.searchParams.get('resolution'),
-    c: [{ t: Math.floor(Date.now() / 900000) * 900000, o: 100, c: 100, h: 101, l: 99, v: 0.001 }] } });
-  if (url.pathname === '/info') {
-    const meta = [{ universe: [{ name: 'BTC', szDecimals: 5, maxLeverage: 40 }] }, [{ markPx: '100', midPx: '100' }]];
-    return route.fulfill({ json: route.request().postDataJSON().type === 'metaAndAssetCtxs' ? meta : [] });
-  }
-  return route.abort();
-});
-
-async function terminal() {
-  const page = await context.newPage();
-  const sockets = [];
-  const messages = [];
-  page.on('pageerror', e => pageErrors.push(e.message));
-  page.setDefaultTimeout(7000);
-  await page.routeWebSocket(/^wss:/, ws => {
-    sockets.push(ws);
-    ws.onMessage(raw => messages.push({ ws, ...JSON.parse(raw.toString()) }));
-  });
-  const ui = id => page.getByTestId(id);
-  async function waitSubscription(channel, since = 0) {
-    await until(() => messages.slice(since).some(m => m.channel === channel && m.type === 'subscribe'));
-  }
-  const book = (nonce, begin, bids, asks, timestamp = Date.now()) => {
-    const levels = rows => rows.map(([p, q]) => ({ price: String(p), size: String(q) }));
-    sockets.at(-1).send(JSON.stringify({ type: (begin === null ? 'subscribed' : 'update') + '/order_book',
-      channel: 'order_book:1', timestamp, order_book: { nonce, begin_nonce: begin ?? 0, last_updated_at: timestamp * 1000,
-        bids: levels(bids), asks: levels(asks) } }));
-  };
-  const stats = (timestamp, mark) => sockets.at(-1).send(JSON.stringify({ channel: 'market_stats:1',
-    type: 'update/market_stats', timestamp, market_stats: { market_id: 1, symbol: 'BTC', mark_price: String(mark) } }));
-  const account = () => page.evaluate(key => JSON.parse(localStorage.getItem(key))?.accounts.live, accountKey);
-  const size = async usd => {
-    await ui('ordertype-market-btn').click();
-    await ui('order-size-input').fill(String(usd));
-  };
-  const submit = () => ui('submit-order-btn').click();
-  await page.goto(origin);
-  await waitSubscription('order_book/1');
-  return { page, ui, sockets, messages, waitSubscription, book, stats, account, size, submit };
-}
-async function until(predicate) {
-  const end = Date.now() + 7000;
-  while (!await predicate()) {
-    if (Date.now() > end) throw Error('Timed out waiting for ' + predicate);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-}
+await installFeeds(context, 'lighter', legacy);
 try {
-  const [a, b] = await Promise.all([terminal(), terminal()]);
+  const [a, b] = await Promise.all([terminal(context, 'lighter', pageErrors), terminal(context, 'lighter', pageErrors)]);
   const initialTime = Date.now();
   for (const t of [a, b]) t.book(10, null, [[99, 20]], [[100, 3]], initialTime);
   await Promise.all([a.size(100), b.size(200)]);
